@@ -79,6 +79,19 @@ describe('Viridian Gym locked/unlocked behavior', () => {
     expect(viridianCityTryUnlockGym(runtime)).toBe(true);
   });
 
+  test('ViridianCity_OnTransition unlocks the gym with badges 02-07', () => {
+    const runtime = createScriptRuntimeState();
+    for (const badge of REQUIRED_BADGES) {
+      setScriptFlag(runtime, badge);
+    }
+    const context = createContext(runtime);
+
+    expect(runScriptById('ViridianCity_OnTransition', context)).toBe(true);
+
+    expect(runtime.vars[GYM_DOOR_VAR]).toBe(1);
+    expect(runtime.flags.has('FLAG_WORLD_MAP_VIRIDIAN_CITY')).toBe(true);
+  });
+
   test('viridianCityTryUnlockGym is idempotent once unlocked', () => {
     const runtime = createScriptRuntimeState();
     for (const badge of REQUIRED_BADGES) {

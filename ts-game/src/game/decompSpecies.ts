@@ -105,13 +105,30 @@ const typeMap: Record<string, DecompTypeId> = {
   TYPE_STEEL: 'steel'
 };
 
+const parseDefineMacro = (source: string, name: string): string => {
+  const defineStart = source.indexOf(`#define ${name}`);
+  if (defineStart < 0) {
+    return '';
+  }
+
+  const nextTopLevelConst = source.indexOf('\nconst ', defineStart);
+  const end = nextTopLevelConst < 0 ? source.length : nextTopLevelConst;
+  return source.slice(defineStart, end).trim();
+};
+
 const parseSpeciesInfo = (source: string): Map<string, DecompSpeciesInfo> => {
   const entries = new Map<string, DecompSpeciesInfo>();
-  const entryRegex = /\[SPECIES_(\w+)\]\s*=\s*\{([\s\S]*?)\n\s*\},/gu;
+  const oldUnownInitializer = parseDefineMacro(source, 'OLD_UNOWN_SPECIES_INFO')
+    .replace(/^#define OLD_UNOWN_SPECIES_INFO\s*/u, '')
+    .replace(/\\\n/g, '\n')
+    .trim();
+  const entryRegex = /\[SPECIES_(\w+)\]\s*=\s*(\{(?:[^{}]|\{[^{}]*\})*\}|OLD_UNOWN_SPECIES_INFO),/gu;
 
   for (const match of source.matchAll(entryRegex)) {
     const species = normalizeSpecies(match[1]);
-    const block = match[2];
+    const block = match[2] === 'OLD_UNOWN_SPECIES_INFO'
+      ? oldUnownInitializer
+      : match[2].replace(/^\{/u, '').replace(/\}$/u, '');
     const typesMatch = block.match(/\.types = \{(TYPE_\w+), (TYPE_\w+)\}/u);
     const typeA = typesMatch ? typeMap[typesMatch[1]] : 'normal';
     const typeB = typesMatch ? typeMap[typesMatch[2]] : typeA;
@@ -147,17 +164,6 @@ const parseSpeciesInfo = (source: string): Map<string, DecompSpeciesInfo> => {
   }
 
   return entries;
-};
-
-const parseDefineMacro = (source: string, name: string): string => {
-  const defineStart = source.indexOf(`#define ${name}`);
-  if (defineStart < 0) {
-    return '';
-  }
-
-  const nextTopLevelConst = source.indexOf('\nconst ', defineStart);
-  const end = nextTopLevelConst < 0 ? source.length : nextTopLevelConst;
-  return source.slice(defineStart, end).trim();
 };
 
 const parseSpeciesTableBody = (source: string): string => {

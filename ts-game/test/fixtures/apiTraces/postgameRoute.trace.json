@@ -1,11 +1,20 @@
 {
   "id": "postgameRoute",
-  "description": "Postgame and link-adjacent accessible API route covering Sevii navigation, Pokémon Center recovery, PC, Pokédex, options, and party management.",
+  "description": "Postgame and link-adjacent accessible API route covering Sevii navigation, Pokémon Center recovery, scripted services, Trainer Tower, Mystery Gift delivery, legendary/event island hooks, PC, Pokédex, options, and party management.",
   "start": { "mapId": "oneIsland", "mode": "overworld" },
   "steps": [
     { "id": "sevii-map-connection", "mode": "overworld", "category": "maps/warps/connections", "provider": "ActionEnumerator.enumerateSemanticNavigation", "actionType": "navigate-to-door-one-island-pokemon-center", "expected": "success" },
     { "id": "pokemon-center-dialogue", "mode": "dialogue", "category": "Pokémon Center", "provider": "ActionEnumerator.enumerateDialogue", "actionType": "dialogue-continue", "target": "dialogue", "expected": "success" },
     { "id": "pc-storage", "mode": "menu", "category": "PC", "provider": "ActionEnumerator.enumeratePcStorage", "actionType": "choose", "target": "pcBox", "expected": "success" },
+    { "id": "daycare-service", "mode": "dialogue", "category": "scripted services", "provider": "ActionEnumerator.enumerateDialogue", "actionType": "dialogue-choice-0", "target": "daycare", "expected": "success" },
+    { "id": "in-game-trade-service", "mode": "dialogue", "category": "scripted services", "provider": "ActionEnumerator.enumerateParty", "actionType": "choose", "target": "trade-party-slot", "expected": "success" },
+    { "id": "move-tutor-service", "mode": "dialogue", "category": "scripted services", "provider": "ActionEnumerator.enumerateParty", "actionType": "choose", "target": "move-tutor-party-slot", "expected": "success" },
+    { "id": "fossil-lab-service", "mode": "dialogue", "category": "scripted services", "provider": "ActionEnumerator.enumerateDialogue", "actionType": "dialogue-choice-0", "target": "fossil-lab", "expected": "success" },
+    { "id": "game-corner-prize-service", "mode": "dialogue", "category": "scripted services", "provider": "ActionEnumerator.enumerateMenu", "actionType": "choose", "target": "game-corner-prize", "expected": "success" },
+    { "id": "trainer-tower-records", "mode": "dialogue", "category": "postgame facilities", "provider": "ActionEnumerator.enumerateDialogue", "actionType": "dialogue-continue", "target": "trainer-tower", "expected": "success" },
+    { "id": "sevii-postgame-event", "mode": "overworld", "category": "postgame facilities", "provider": "ActionEnumerator.enumerateSemanticNavigation", "actionType": "navigate-to-door-island-cave", "target": "sevii-event", "expected": "success" },
+    { "id": "mystery-gift-delivery", "mode": "dialogue", "category": "postgame facilities", "provider": "ActionEnumerator.enumerateDialogue", "actionType": "dialogue-continue", "target": "mystery-gift-man", "expected": "success" },
+    { "id": "legendary-event-island", "mode": "overworld", "category": "postgame facilities", "provider": "ActionEnumerator.enumerateSemanticNavigation", "actionType": "navigate-to-trigger-event-island-legendary", "target": "event-island", "expected": "success" },
     { "id": "pokedex-panel", "mode": "menu", "category": "Pokédex", "provider": "ActionEnumerator.enumerateMenu", "actionType": "choose", "target": "menu", "expected": "success" },
     { "id": "options-panel", "mode": "menu", "category": "options", "provider": "ActionEnumerator.enumerateOptions", "actionType": "optionAdjust", "target": "panel", "expected": "success" },
     { "id": "party-panel", "mode": "menu", "category": "party", "provider": "ActionEnumerator.enumerateParty", "actionType": "choose", "target": "panel", "expected": "success" }

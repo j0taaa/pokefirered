@@ -5,6 +5,7 @@ import { SessionManager } from '../src/api/sessionManager';
 import type { TextApiOption } from '../src/api/textApiTypes';
 import { addBagItem } from '../src/game/bag';
 import { setMoney } from '../src/game/decompMoney';
+import { createDefaultParty } from '../src/game/pokemonStorage';
 
 const createSession = () => {
   const manager = new SessionManager({ createId: () => `menu-api-${Math.random().toString(16).slice(2)}` });
@@ -87,6 +88,8 @@ describe('Text API menu semantics and execution', () => {
 
   it('exposes party Pokémon stats and executes switch actions', () => {
     const { gameSession, version } = createSession();
+    const runtime = gameSession.getRuntimeState().scriptRuntime;
+    runtime.party.splice(0, runtime.party.length, ...createDefaultParty());
     let currentVersion = openStartMenu(gameSession, version);
     currentVersion = execute(gameSession, currentVersion, findOption(enumerator.enumerate(gameSession), (option) => option.label === 'POKéMON'));
 
@@ -129,6 +132,39 @@ describe('Text API menu semantics and execution', () => {
     execute(gameSession, currentVersion, findOption(enumerator.enumerate(gameSession), (option) => option.label.startsWith('Yes, confirm')));
 
     expect(state.scriptRuntime.bag.pockets.items.some((slot) => slot.itemId === 'ITEM_POTION')).toBe(true);
+  });
+
+  it('exposes shop sell inventory and executes a sell flow', () => {
+    const { gameSession, version } = createSession();
+    const state = gameSession.getRuntimeState();
+    setMoney(state.scriptRuntime, 0);
+    addBagItem(state.scriptRuntime.bag, 'ITEM_NUGGET', 1);
+    state.dialogue.active = true;
+    state.dialogue.shop = {
+      kind: 'mart',
+      mode: 'sellList',
+      items: ['ITEM_FULL_RESTORE'],
+      buyMenuWindows: {} as never,
+      moneyBox: { windowId: 0, money: 0 } as never,
+      yesNoWindow: { windowId: 0 } as never,
+      prompt: '',
+      selectedIndex: 0,
+      scrollOffset: 0,
+      currentItemId: null,
+      quantity: 1,
+      maxQuantity: 1,
+      pendingMode: null
+    };
+    state.dialogue.scriptSession = { specialState: { kind: 'mart' } } as never;
+
+    let currentVersion = version;
+    const sellOptions = enumerator.enumerate(gameSession);
+    expect(sellOptions.map((option) => option.label)).toContain('Sell NUGGET - ¥5000');
+    currentVersion = execute(gameSession, currentVersion, findOption(sellOptions, (option) => option.label.startsWith('Sell NUGGET')));
+    execute(gameSession, currentVersion, findOption(enumerator.enumerate(gameSession), (option) => option.label.startsWith('Yes, confirm')));
+
+    expect(state.scriptRuntime.bag.pockets.items.some((slot) => slot.itemId === 'ITEM_NUGGET')).toBe(false);
+    expect(state.scriptRuntime.vars.money).toBe(5000);
   });
 
   it('exposes save cancel and result narration paths', () => {

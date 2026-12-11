@@ -1,6 +1,6 @@
 import type { GameRuntimeState, GameSession } from '../core/gameSession';
-import { evaluateFieldCollision, getDirectionVector } from '../game/fieldCollision';
-import { getBattleBagChoices, type BattleBagChoice, type BattleCommand, type BattleMove, type BattlePokemonSnapshot } from '../game/battle';
+import { evaluateFieldCollision, getDirectionVector, resolveStepTarget, type FieldCollisionEvaluation } from '../game/fieldCollision';
+import { calculateDamagePreview, calculateTypeEffectiveness, getBattleBagChoices, type BattleBagChoice, type BattleCommand, type BattleMove, type BattlePokemonSnapshot } from '../game/battle';
 import {
   getBagListEntries,
   getBagPocketLabel,
@@ -14,9 +14,14 @@ import { OBJ_EVENT_GFX_CUT_TREE } from '../game/decompFldEffCut';
 import { OBJ_EVENT_GFX_ROCK_SMASH_ROCK } from '../game/decompFldEffRockSmash';
 import { canFish } from '../game/decompFishing';
 import { checkPartyMove, getPartySizeConstant, OBJ_EVENT_GFX_PUSHABLE_BOULDER } from '../game/decompFldEffStrength';
-import { MetatileBehavior_IsSurfable, MetatileBehavior_IsWaterfall } from '../game/fieldCollision';
-import { isNpcVisible, type NpcState } from '../game/npc';
+import { MetatileAtCoordsIsWaterTile, MetatileBehavior_IsWaterfall } from '../game/fieldCollision';
+import { withEliteFourDoorCollision } from '../game/eliteFourDoors';
+import { getNpcRuntimeObject, isNpcVisible, type NpcState } from '../game/npc';
 import { getPlayerRuntimeObject } from '../game/player';
+import { withPokemonMansionSwitchCollision } from '../game/pokemonMansionSwitches';
+import { withSilphCoDoorCollision } from '../game/silphCoDoors';
+import { withVermilionGymLockCollision } from '../game/vermilionGymLocks';
+import { withCinnabarGymQuizDoorCollision } from '../game/cinnabarGymQuizDoors';
 import { findWarpAtTile, MetatileBehavior_IsWarpDoor } from '../game/warps';
 import type { PlayerState } from '../game/player';
 import type { ScriptRuntimeState } from '../game/scripts';
@@ -24,17 +29,19 @@ import { getPcActionLabel, PC_ACTION_ORDER } from '../game/pcStorage';
 import { getSpeciesDisplayName, type FieldPokemon } from '../game/pokemonStorage';
 import type { TriggerZone } from '../world/mapSource';
 import { loadMapById } from '../world/mapSource';
-import { getCollisionTilePosition, getTileIndex, MapGridGetMetatileBehaviorAt, type TileDirection, type TileMap } from '../world/tileMap';
+import { getCollisionTilePosition, getTileIndex, MapGridGetElevationAt, MapGridGetMetatileBehaviorAt, type TileDirection, type TileMap } from '../world/tileMap';
 import { determineTextApiMode } from './stateObserver';
+import { HM_TEACHING_DESCRIPTORS, pokemonCanLearnHm, runtimeHasHm, partyHasMove } from './tmhmTeaching';
 import type { TextApiAction, TextApiJsonValue, TextApiMode, TextApiOption } from './textApiTypes';
 
 type Direction = 'north' | 'south' | 'west' | 'east';
 type Facing = PlayerState['facing'];
+const MB_FAST_WATER = 0x11;
 type NavigationTargetKind = 'tile' | 'connection' | 'door' | 'warp' | 'npc' | 'sign';
 
 type VersionedGameSession = GameSession & { readonly version?: number };
 
-const RAW_CONTROL_PATTERN = /(^|[^a-z0-9])((?:press|tap|hold|use)\s+(?:a|b|start|select|up|down|left|right)|(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|button|key)(?=$|[^a-z0-9])/iu;
+const RAW_CONTROL_PATTERN = /(^|[^a-z0-9])((?:press|tap|hold)\s+(?:a|b|start|select|up|down|left|right)|use\s+(?:the\s+)?(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|button)(?=$|[^a-z0-9])/iu;
 
 const DIRECTION_LABELS: Record<Direction, string> = {
   north: 'north',
@@ -79,6 +86,12 @@ const OPTION_SETTING_LABELS: Record<string, string> = {
   cancel: 'Cancel'
 };
 const WATER_BEHAVIORS = new Set([0x10, 0x11, 0x12, 0x13, 0x15, 0x1a, 0x1b, 0x50, 0x51, 0x52, 0x53]);
+const SPECIAL_MOVE_TYPES = new Set(['fire', 'water', 'grass', 'electric', 'ice', 'psychic', 'dragon', 'dark']);
+const ELITE_FOUR_ENTRY_ROOMS: Record<string, { readonly trainer: string; readonly defeatedFlag: string }> = {
+  MAP_POKEMON_LEAGUE_LORELEIS_ROOM: { trainer: 'Lorelei', defeatedFlag: 'FLAG_DEFEATED_LORELEI' },
+  MAP_POKEMON_LEAGUE_BRUNOS_ROOM: { trainer: 'Bruno', defeatedFlag: 'FLAG_DEFEATED_BRUNO' },
+  MAP_POKEMON_LEAGUE_AGATHAS_ROOM: { trainer: 'Agatha', defeatedFlag: 'FLAG_DEFEATED_AGATHA' }
+};
 
 const safePublicText = (value: string, fallback: string): string => {
   const normalized = value.replace(/\s+/gu, ' ').trim();
@@ -207,6 +220,16 @@ const partyDisabledReason = (
   return undefined;
 };
 
+const itemTargetDisabledReason = (
+  battle: GameRuntimeState['battle'],
+  pokemon: BattlePokemonSnapshot
+): string | undefined => {
+  if (battle.pendingBattleItemId === 'ITEM_REVIVE' || battle.pendingBattleItemId === 'ITEM_MAX_REVIVE') {
+    return pokemon.hp <= 0 ? undefined : 'Revive can only target a fainted Pokémon.';
+  }
+  return undefined;
+};
+
 const isBattleBallChoice = (choice: BattleBagChoice): boolean =>
   choice.itemId !== null && /_BALL$/u.test(choice.itemId);
 
@@ -238,7 +261,8 @@ const makeOption = ({
   category,
   enabled = true,
   disabledReason,
-  action
+  action,
+  metadata
 }: {
   readonly version: number;
   readonly mode: TextApiMode;
@@ -249,6 +273,7 @@ const makeOption = ({
   readonly enabled?: boolean;
   readonly disabledReason?: string;
   readonly action: TextApiAction;
+  readonly metadata?: TextApiJsonValue;
 }): TextApiOption => ({
   id: optionId(version, mode, idParts),
   label,
@@ -256,8 +281,20 @@ const makeOption = ({
   category,
   enabled,
   ...(enabled ? {} : { disabledReason: disabledReason ?? 'This option is not available right now.' }),
-  action
+  action,
+  ...(metadata === undefined ? {} : { metadata })
 });
+
+const scriptContinueOption = (version: number, mode: TextApiMode): TextApiOption =>
+  makeOption({
+    version,
+    mode,
+    idParts: ['script', 'continue'],
+    label: 'Continue script',
+    description: 'Advance a running field script that is waiting on text or cleanup.',
+    category: 'system',
+    action: { type: 'continue', target: 'script' }
+  });
 
 const indexedRows = (rows: readonly string[] | undefined): readonly string[] => rows ?? [];
 
@@ -274,11 +311,18 @@ const facingVector = (facing: Facing): { readonly x: number; readonly y: number 
   }
 };
 
-const tileAheadOfPlayer = (player: PlayerState, map: TileMap): { readonly x: number; readonly y: number } => {
+const tileAheadOfPlayerInDirection = (
+  player: PlayerState,
+  map: TileMap,
+  facing: Facing
+): { readonly x: number; readonly y: number } => {
   const playerTile = player.currentTile ?? getCollisionTilePosition(player.position, map.tileSize);
-  const direction = facingVector(player.facing);
+  const direction = facingVector(facing);
   return { x: playerTile.x + direction.x, y: playerTile.y + direction.y };
 };
+
+const tileAheadOfPlayer = (player: PlayerState, map: TileMap): { readonly x: number; readonly y: number } =>
+  tileAheadOfPlayerInDirection(player, map, player.facing);
 
 const playerTile = (player: PlayerState, map: TileMap): { readonly x: number; readonly y: number } =>
   player.currentTile ?? getCollisionTilePosition(player.position, map.tileSize);
@@ -388,9 +432,102 @@ const starterSpeciesFromNpc = (npc: NpcState): string | null => {
 
 const isItemBallNpc = (npc: NpcState): boolean => npc.graphicsId === 'OBJ_EVENT_GFX_ITEM_BALL';
 
+const isOakLabMap = (state: GameRuntimeState): boolean =>
+  state.map.id === 'MAP_PALLET_TOWN_PROFESSOR_OAKS_LAB';
+
+const oakLabScene = (state: GameRuntimeState): number =>
+  state.scriptRuntime.vars.VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB ?? 0;
+
+const isStarterBallNpc = (npc: NpcState): boolean =>
+  starterSpeciesFromNpc(npc) !== null;
+
 const isOakLabStarterSelectionScene = (state: GameRuntimeState): boolean =>
-  state.map.id === 'MAP_PALLET_TOWN_PROFESSOR_OAKS_LAB'
-  && (state.scriptRuntime.vars.VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB ?? 0) === 2;
+  isOakLabMap(state) && oakLabScene(state) === 2;
+
+const hasFacingStarterChoice = (state: GameRuntimeState): boolean => {
+  const npc = npcInFront(state);
+  return npc !== null && isStarterBallNpc(npc) && isOakLabStarterSelectionScene(state);
+};
+
+const hasSeenGenericStarterBallText = (state: GameRuntimeState): boolean =>
+  isOakLabMap(state)
+  && oakLabScene(state) !== 2
+  && /PalletTown_ProfessorOaksLab_EventScript_(Bulbasaur|Squirtle|Charmander)Ball/u.test(state.scriptRuntime.lastScriptId ?? '');
+
+const hasSeenOakAbsentRivalText = (state: GameRuntimeState): boolean =>
+  isOakLabMap(state)
+  && oakLabScene(state) < 2
+  && state.scriptRuntime.lastScriptId === 'PalletTown_ProfessorOaksLab_EventScript_Rival';
+
+const promptTypeForDialogue = (state: GameRuntimeState): string | null => {
+  const text = `${state.dialogue.text}\n${state.dialogue.queue.join('\n')}`;
+  const scriptId = `${state.dialogue.scriptSession?.rootScriptId ?? ''}\n${state.dialogue.scriptSession?.currentLabel ?? ''}`;
+  if (state.dialogue.choice?.kind === 'yesno' && /starter|bulbasaur|charmander|squirtle|ball/iu.test(scriptId)) {
+    return 'starter-confirmation';
+  }
+  if (state.dialogue.choice?.kind === 'yesno' && /nickname|give.*name|nickname.*\?/iu.test(text)) {
+    return 'nickname-confirmation';
+  }
+  return state.dialogue.choice ? `${state.dialogue.choice.kind}-choice` : null;
+};
+
+const dialogueChoiceLabel = (state: GameRuntimeState, rawLabel: string, index: number): string => {
+  const safeLabel = safePublicText(rawLabel, `choice ${index + 1}`);
+  const promptType = promptTypeForDialogue(state);
+  if (promptType === 'starter-confirmation') {
+    return index === 0 ? 'Yes, choose this starter' : 'No, choose a different starter';
+  }
+  if (promptType === 'nickname-confirmation') {
+    return index === 0 ? 'Yes, enter a nickname' : 'No, keep the default name';
+  }
+  return `Choose ${safeLabel}`;
+};
+
+const dialogueChoiceMetadata = (state: GameRuntimeState, index: number): TextApiJsonValue => {
+  const promptType = promptTypeForDialogue(state);
+  return {
+    promptType,
+    choiceIndex: index,
+    recommendedForRoute: promptType === 'starter-confirmation' && index === 0
+      ? 'yes-to-confirm-starter'
+      : promptType === 'nickname-confirmation' && index === 1
+        ? 'no-to-skip-nickname'
+        : null
+  };
+};
+
+const interactionKindForNpc = (npc: NpcState, state: GameRuntimeState): string => {
+  if (npc.itemId || isItemBallNpc(npc)) return 'item';
+  if (starterSpeciesFromNpc(npc) && isOakLabStarterSelectionScene(state)) return 'starter-choice';
+  if (npc.trainerType && npc.trainerType !== 'TRAINER_TYPE_NONE') return 'trainer-battle';
+  if (/TrainerBattle|_Trainer|RivalBattle|EventScript_Rival/iu.test(npc.interactScriptId ?? '')) return 'trainer-battle';
+  return 'dialogue';
+};
+
+const battleMoveCategory = (move: BattleMove): string =>
+  SPECIAL_MOVE_TYPES.has(move.type) ? 'special' : 'physical';
+
+const battleMoveMetadata = (battle: GameRuntimeState['battle'], move: BattleMove, index: number): TextApiJsonValue => {
+  const opponent = battle.opponentSide.party[battle.opponentSide.activePartyIndexes[0] ?? 0] ?? battle.wildMon;
+  const damage = calculateDamagePreview(battle.playerMon, opponent, move);
+  const effectiveness = move.power > 0 ? calculateTypeEffectiveness(move.type, opponent.types) : 1;
+  return {
+    moveId: move.id,
+    moveIndex: index,
+    type: move.type,
+    power: move.power,
+    category: battleMoveCategory(move),
+    accuracy: move.accuracy,
+    ppRemaining: move.ppRemaining,
+    pp: move.pp,
+    target: move.target,
+    effect: move.effect,
+    opponentSpecies: opponent.species,
+    opponentTypes: opponent.types,
+    effectiveness,
+    damagePreview: damage
+  };
+};
 
 const navigationValue = (
   mapId: string,
@@ -520,6 +657,184 @@ const movementBlockReason = (state: GameRuntimeState, direction: TileDirection):
   }
 };
 
+const canSetUpFieldMoveSurfInDirection = (
+  state: GameRuntimeState,
+  direction: TileDirection,
+  targetBehavior: number | null
+): boolean => {
+  // Mirrors SetUpFieldMove_Surf plus IsPlayerFacingSurfableFishableWater in the decomp.
+  if (state.player.avatarMode === 'surfing') {
+    return false;
+  }
+
+  const playerObject = getPlayerRuntimeObject(state.player, state.map);
+  const target = resolveStepTarget(state.map, playerTile(state.player, state.map), direction, loadMapById);
+  const resolvedTargetBehavior = target
+    ? MapGridGetMetatileBehaviorAt(target.map, target.tile.x, target.tile.y)
+    : targetBehavior;
+  if (resolvedTargetBehavior === MB_FAST_WATER) {
+    return false;
+  }
+
+  const collision = evaluateFieldCollision({
+    map: state.map,
+    object: playerObject,
+    direction,
+    objects: collisionObjects(state).filter((object) => object.id !== playerObject.id),
+    loadMapById
+  });
+  if (collision.result === 'none' || collision.result === 'ledgeJump') {
+    return false;
+  }
+
+  const waterTarget = collision.target ?? target;
+  return waterTarget !== null
+    && interactionElevation(state) === 3
+    && MetatileAtCoordsIsWaterTile(waterTarget.map, waterTarget.tile.x, waterTarget.tile.y);
+};
+
+const canSetUpFieldMoveSurf = (state: GameRuntimeState, targetBehavior: number | null): boolean =>
+  canSetUpFieldMoveSurfInDirection(state, state.player.facing, targetBehavior);
+
+const isNavigablePathCollision = (collision: FieldCollisionEvaluation): boolean =>
+  collision.result === 'none' || collision.result === 'ledgeJump';
+
+const canReachConnection = (state: GameRuntimeState, direction: TileDirection, destinationMapId: string): boolean => {
+  const start = playerTile(state.player, state.map);
+  const startElevation = state.player.currentElevation ?? 0;
+  const queue: { readonly x: number; readonly y: number; readonly elevation: number }[] = [{ ...start, elevation: startElevation }];
+  const seen = new Set<string>([`${start.x},${start.y},${startElevation}`]);
+  const maxVisited = Math.max(1, state.map.width * state.map.height);
+  const objects = visibleNpcs(state).map((npc) => getNpcRuntimeObject(npc, state.map));
+  const playerObjectAt = (x: number, y: number, elevation: number) => ({
+    ...getPlayerRuntimeObject(state.player, state.map),
+    currentTile: { x, y },
+    previousTile: { x, y },
+    initialTile: { x, y },
+    currentElevation: elevation,
+    previousElevation: elevation
+  });
+  const evaluate = (x: number, y: number, elevation: number, stepDirection: TileDirection): FieldCollisionEvaluation | null => {
+    try {
+      return evaluateFieldCollision({
+        map: state.map,
+        object: playerObjectAt(x, y, elevation),
+        direction: stepDirection,
+        objects,
+        loadMapById
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  for (let index = 0; index < queue.length && seen.size <= maxVisited; index += 1) {
+    const current = queue[index];
+    const connectionCollision = evaluate(current.x, current.y, current.elevation, direction);
+    if (connectionCollision?.result === 'none'
+      && connectionCollision.target?.viaConnection === true
+      && connectionCollision.target.map.id === destinationMapId) {
+      return true;
+    }
+
+    for (const nextDirection of ['up', 'down', 'left', 'right'] as const) {
+      const collision = evaluate(current.x, current.y, current.elevation, nextDirection);
+      if (!collision || !isNavigablePathCollision(collision) || !collision.movementTarget || collision.movementTarget.map.id !== state.map.id) {
+        continue;
+      }
+
+      const next = collision.movementTarget.tile;
+      const nextElevation = MapGridGetElevationAt(collision.movementTarget.map, next.x, next.y);
+      const key = `${next.x},${next.y},${nextElevation}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      queue.push({ x: next.x, y: next.y, elevation: nextElevation });
+    }
+  }
+
+  return false;
+};
+
+const canReachNavigationTile = (state: GameRuntimeState, targetX: number, targetY: number): boolean => {
+  const start = playerTile(state.player, state.map);
+  if (start.x === targetX && start.y === targetY) {
+    return true;
+  }
+
+  const startElevation = state.player.currentElevation ?? 0;
+  const queue: { readonly x: number; readonly y: number; readonly elevation: number }[] = [{ ...start, elevation: startElevation }];
+  const seen = new Set<string>([`${start.x},${start.y},${startElevation}`]);
+  const maxVisited = Math.max(1, state.map.width * state.map.height);
+  const objects = visibleNpcs(state).map((npc) => getNpcRuntimeObject(npc, state.map));
+  const playerObjectAt = (x: number, y: number, elevation: number) => ({
+    ...getPlayerRuntimeObject(state.player, state.map),
+    currentTile: { x, y },
+    previousTile: { x, y },
+    initialTile: { x, y },
+    currentElevation: elevation,
+    previousElevation: elevation
+  });
+  const evaluate = (x: number, y: number, elevation: number, stepDirection: TileDirection): FieldCollisionEvaluation | null => {
+    try {
+      return evaluateFieldCollision({
+        map: state.map,
+        object: playerObjectAt(x, y, elevation),
+        direction: stepDirection,
+        objects,
+        loadMapById
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  for (let index = 0; index < queue.length && seen.size <= maxVisited; index += 1) {
+    const current = queue[index];
+    for (const direction of ['up', 'down', 'left', 'right'] as const) {
+      const collision = evaluate(current.x, current.y, current.elevation, direction);
+      if (!collision || !isNavigablePathCollision(collision) || !collision.movementTarget || collision.movementTarget.map.id !== state.map.id) {
+        continue;
+      }
+
+      const next = collision.movementTarget.tile;
+      const nextElevation = MapGridGetElevationAt(collision.movementTarget.map, next.x, next.y);
+      const isTargetTile = next.x === targetX && next.y === targetY;
+      if (!isTargetTile && findWarpAtTile(state.map, next.x, next.y, nextElevation) !== null) {
+        continue;
+      }
+      if (isTargetTile) {
+        return true;
+      }
+
+      const key = `${next.x},${next.y},${nextElevation}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      queue.push({ x: next.x, y: next.y, elevation: nextElevation });
+    }
+  }
+
+  return false;
+};
+
+const connectionDisabledReason = (state: GameRuntimeState, direction: TileDirection, destinationMapId: string): string | null =>
+  canReachConnection(state, direction, destinationMapId)
+    ? null
+    : `No reachable path to the ${DIRECTION_LABELS[TILE_TO_API_DIRECTION[direction]]} map connection from here.`;
+
+const navigationTileDisabledReason = (state: GameRuntimeState, targetX: number, targetY: number, targetLabel: string): string | null =>
+  canReachNavigationTile(state, targetX, targetY)
+    ? null
+    : `No reachable path to ${targetLabel} from here.`;
+
+const alreadyAtNavigationTarget = (state: GameRuntimeState, targetX: number, targetY: number): boolean => {
+  const current = playerTile(state.player, state.map);
+  return current.x === targetX && current.y === targetY;
+};
+
 const adjacentStandTile = (
   state: GameRuntimeState,
   targetX: number,
@@ -529,6 +844,7 @@ const adjacentStandTile = (
     const tile = npcTile(npc, state.map);
     return `${tile.x},${tile.y}`;
   }));
+  const candidates: { readonly x: number; readonly y: number; readonly finalFacing: Direction }[] = [];
   for (const direction of ['up', 'down', 'left', 'right'] as const) {
     const vector = getDirectionVector(direction);
     const standX = targetX - vector.x;
@@ -536,11 +852,20 @@ const adjacentStandTile = (
     if (getTileIndex(state.map, standX, standY) === null) {
       continue;
     }
+    if (MapGridGetMetatileBehaviorAt(state.map, standX, standY) === MB_COUNTER) {
+      const counterStandX = standX - vector.x;
+      const counterStandY = standY - vector.y;
+      if (getTileIndex(state.map, counterStandX, counterStandY) !== null
+        && (state.map.collisionValues?.[counterStandY * state.map.width + counterStandX] ?? 0) === 0
+        && !occupied.has(`${counterStandX},${counterStandY}`)) {
+        candidates.push({ x: counterStandX, y: counterStandY, finalFacing: TILE_TO_API_DIRECTION[direction] });
+      }
+    }
     if ((state.map.collisionValues?.[standY * state.map.width + standX] ?? 0) === 0 && !occupied.has(`${standX},${standY}`)) {
-      return { x: standX, y: standY, finalFacing: TILE_TO_API_DIRECTION[direction] };
+      candidates.push({ x: standX, y: standY, finalFacing: TILE_TO_API_DIRECTION[direction] });
     }
   }
-  return null;
+  return candidates.find((candidate) => canReachNavigationTile(state, candidate.x, candidate.y)) ?? candidates[0] ?? null;
 };
 
 const npcInFront = (state: GameRuntimeState): NpcState | null => {
@@ -558,7 +883,23 @@ const npcInFront = (state: GameRuntimeState): NpcState | null => {
 
 export class ActionEnumerator {
   enumerate(session: GameSession): TextApiOption[] {
-    const state = session.getRuntimeState();
+    const rawState = session.getRuntimeState();
+    const state = {
+      ...rawState,
+      map: withPokemonMansionSwitchCollision(
+        withEliteFourDoorCollision(
+          withSilphCoDoorCollision(
+            withVermilionGymLockCollision(
+              withCinnabarGymQuizDoorCollision(rawState.map, rawState.scriptRuntime),
+              rawState.scriptRuntime
+            ),
+            rawState.scriptRuntime
+          ),
+          rawState.scriptRuntime
+        ),
+        rawState.scriptRuntime
+      )
+    };
     const mode = determineTextApiMode(state);
     const version = versionOf(session);
 
@@ -589,7 +930,10 @@ export class ActionEnumerator {
       case 'trainerSee':
         return [this.waitOption(version, mode, 'Trainer encounter is starting.')];
       case 'script':
-        return [this.waitOption(version, mode, 'Game input is locked by running script logic.')];
+        return [
+          this.waitOption(version, mode, 'Game input is locked by running script logic.'),
+          scriptContinueOption(version, mode)
+        ];
       case 'saveLoad':
         return this.enumerateSaveLoad(state, version, mode);
       case 'resolvedBattle':
@@ -613,6 +957,8 @@ export class ActionEnumerator {
     return [
       ...movement,
       ...this.enumerateFieldInteractions(state, version, mode),
+      ...this.enumerateTmhmTeaching(state, version, mode),
+      ...this.enumerateScriptedRoomEntry(state, version, mode),
       ...this.enumerateSemanticNavigation(state, version, mode),
       makeOption({
         version,
@@ -635,20 +981,71 @@ export class ActionEnumerator {
     ];
   }
 
+  private enumerateTmhmTeaching(state: GameRuntimeState, version: number, mode: TextApiMode): TextApiOption[] {
+    const runtime = state.scriptRuntime;
+    return HM_TEACHING_DESCRIPTORS.flatMap((hm) => {
+      if (!runtimeHasHm(runtime, hm) || partyHasMove(runtime, hm.moveId)) {
+        return [];
+      }
+
+      return runtime.party
+        .map((pokemon, index) => ({ pokemon, index }))
+        .filter(({ pokemon }) => pokemonCanLearnHm(pokemon, hm))
+        .map(({ pokemon, index }) => makeOption({
+          version,
+          mode,
+          idParts: ['teach', hm.itemId.toLowerCase().replace(/^item_/u, ''), hm.label.toLowerCase(), `${index}`, pokemon.species],
+          label: `Teach ${hm.label} to ${getSpeciesDisplayName(pokemon.species)}`,
+          description: `Use ${hm.itemId} from the TM Case to teach ${hm.label} using TM/HM compatibility.`,
+          category: 'fieldMove',
+          action: { type: hm.actionType, target: 'party', value: index }
+        }));
+    });
+  }
+
+  private enumerateScriptedRoomEntry(state: GameRuntimeState, version: number, mode: TextApiMode): TextApiOption[] {
+    const room = ELITE_FOUR_ENTRY_ROOMS[state.map.id];
+    const current = playerTile(state.player, state.map);
+    if (!room || state.scriptRuntime.flags.has(room.defeatedFlag) || current.x !== 6 || current.y !== 12) {
+      return [];
+    }
+
+    const northBlocked = movementBlockReason(state, 'up') !== null;
+    if (!northBlocked) {
+      return [];
+    }
+
+    return [makeOption({
+      version,
+      mode,
+      idParts: ['navigate', 'scripted-entry', state.map.id, 'north'],
+      label: `Proceed north into ${room.trainer}'s room`,
+      description: `Start the scripted walk-in sequence for ${room.trainer}'s Elite Four room.`,
+      category: 'navigation',
+      action: { type: 'interact', target: `${state.map.id}:scripted-entry-north` }
+    })];
+  }
+
   private enumerateCardinalMovement(state: GameRuntimeState, version: number, mode: TextApiMode): TextApiOption[] {
     return (['north', 'south', 'west', 'east'] as const).map((direction) => {
-      const blockedReason = movementBlockReason(state, API_TO_TILE_DIRECTION[direction]);
+      const tileDirection = API_TO_TILE_DIRECTION[direction];
+      const blockedReason = movementBlockReason(state, tileDirection);
+      const targetTile = tileAheadOfPlayerInDirection(state.player, state.map, tileDirection);
+      const targetBehavior = MapGridGetMetatileBehaviorAt(state.map, targetTile.x, targetTile.y);
+      const canFaceSurfableWater = blockedReason !== null
+        && state.player.facing !== tileDirection
+        && canSetUpFieldMoveSurfInDirection(state, tileDirection, targetBehavior);
       return makeOption({
         version,
         mode,
         idParts: ['move', direction],
         label: `Walk ${DIRECTION_LABELS[direction]}`,
-        description: blockedReason
+        description: blockedReason && !canFaceSurfableWater
           ? `Cannot walk ${DIRECTION_LABELS[direction]}: ${blockedReason}`
           : `Face ${DIRECTION_LABELS[direction]} and try to move one step.`,
         category: 'movement',
-        enabled: blockedReason === null,
-        disabledReason: blockedReason ?? undefined,
+        enabled: blockedReason === null || canFaceSurfableWater,
+        disabledReason: blockedReason && !canFaceSurfableWater ? blockedReason : undefined,
         action: { type: 'move', target: direction }
       });
     });
@@ -679,17 +1076,30 @@ export class ActionEnumerator {
       const label = semanticScope === 'route'
         ? `Go ${DIRECTION_LABELS[targetDirection]} to ${mapName(connection.map)}`
         : `Exit ${DIRECTION_LABELS[targetDirection]} to ${mapName(connection.map)}`;
+      const disabledReason = connectionDisabledReason(state, connection.direction, connection.map);
       options.push(makeOption({
         version,
         mode,
         idParts: ['navigate', 'connection', targetDirection, connection.map],
         label,
-        description: `Navigate to the ${DIRECTION_LABELS[targetDirection]} map connection for ${mapName(connection.map)}.`,
+        description: disabledReason ?? `Navigate to the ${DIRECTION_LABELS[targetDirection]} map connection for ${mapName(connection.map)}.`,
         category: 'navigation',
+        enabled: disabledReason === null,
+        disabledReason: disabledReason ?? undefined,
         action: {
           type: navigationActionType(`connection-${targetDirection}-${connection.map}`),
           target: connection.map,
           value: navigationValue(state.map.id, destinationX, destinationY, 'connection', targetDirection)
+        },
+        metadata: {
+          navigationKind: 'map-connection',
+          sourceMapId: state.map.id,
+          destinationMapId: connection.map,
+          direction: targetDirection,
+          playerAtMapEdge: player.x === destinationX || player.y === destinationY,
+          routeHint: state.scriptRuntime.bag.pockets.keyItems.some((slot) => slot.itemId === 'ITEM_OAKS_PARCEL' && slot.quantity > 0)
+            ? 'Oak parcel is in the Bag; route intent is to return to Professor Oak in Pallet Town.'
+            : null
         }
       }));
     }
@@ -698,16 +1108,19 @@ export class ActionEnumerator {
       const behavior = MapGridGetMetatileBehaviorAt(state.map, warp.x, warp.y);
       const destination = mapName(warp.destMap);
       const isDoor = (behavior !== null && (behavior === 0x69 || MetatileBehavior_IsWarpDoor(behavior)))
-        || /MART|HOUSE|CENTER|GYM|LAB|BUILDING|CAVE|FOREST|TOWER/iu.test(warp.destMap);
+        || (warp.destMap !== state.map.id && /MART|HOUSE|CENTER|GYM|LAB|BUILDING|CAVE|FOREST|TOWER/iu.test(warp.destMap));
       if (isDoor) {
         const stand = adjacentStandTile(state, warp.x, warp.y) ?? { x: warp.x, y: warp.y + 1, finalFacing: 'north' as const };
+        const disabledReason = navigationTileDisabledReason(state, stand.x, stand.y, 'the doorway');
         options.push(makeOption({
           version,
           mode,
           idParts: ['navigate', 'door', warp.destMap, `${warp.x}`, `${warp.y}`],
           label: `Enter ${destination}`,
-          description: `Navigate to the doorway for ${destination} and enter it using normal movement.`,
+          description: disabledReason ?? `Navigate to the doorway for ${destination} and enter it using normal movement.`,
           category: 'navigation',
+          enabled: disabledReason === null,
+          disabledReason: disabledReason ?? undefined,
           action: {
             type: navigationActionType(`door-${warp.destMap}-${warp.x}-${warp.y}`),
             target: warp.destMap,
@@ -715,13 +1128,16 @@ export class ActionEnumerator {
           }
         }));
       } else {
+        const disabledReason = navigationTileDisabledReason(state, warp.x, warp.y, 'the warp point');
         options.push(makeOption({
           version,
           mode,
           idParts: ['navigate', 'warp', warp.destMap, `${warp.x}`, `${warp.y}`],
           label: `Exit to ${destination}`,
-          description: `Navigate to the warp point for ${destination}.`,
+          description: disabledReason ?? `Navigate to the warp point for ${destination}.`,
           category: 'navigation',
+          enabled: disabledReason === null,
+          disabledReason: disabledReason ?? undefined,
           action: {
             type: navigationActionType(`warp-${warp.destMap}-${warp.x}-${warp.y}`),
             target: warp.destMap,
@@ -732,47 +1148,83 @@ export class ActionEnumerator {
     }
 
     for (const npc of visibleNpcs(state)) {
-      if (npc.itemId) {
-        continue;
-      }
       const tile = npcTile(npc, state.map);
       const stand = adjacentStandTile(state, tile.x, tile.y);
       if (!stand) {
         continue;
       }
-      const label = safePublicText(optionLabelFromId(npc.id), 'person');
+      const itemName = npc.itemId ? getItemDefinition(npc.itemId).name : null;
+      const label = itemName ?? safePublicText(optionLabelFromId(npc.id), 'person');
+      const alreadyThere = alreadyAtNavigationTarget(state, stand.x, stand.y);
+      const starterSpecies = starterSpeciesFromNpc(npc);
+      const starterNavigationDisabledReason = starterSpecies && hasFacingStarterChoice(state)
+        ? 'Already facing a starter ball; choose the starter directly instead of navigating between balls.'
+        : starterSpecies && hasSeenGenericStarterBallText(state)
+          ? 'Starter balls only give generic text until Oak starts the choice scene; leave the lab to trigger Oak.'
+          : null;
+      const rivalNavigationDisabledReason = npc.id === 'LOCALID_OAKS_LAB_RIVAL' && hasSeenOakAbsentRivalText(state)
+        ? "The rival already said Oak is not around; leave Oak's Lab to trigger Oak outside."
+        : null;
+      const disabledReason = starterNavigationDisabledReason
+        ?? rivalNavigationDisabledReason
+        ?? (alreadyThere
+          ? `Already in position beside ${label}.`
+          : navigationTileDisabledReason(state, stand.x, stand.y, label));
+      const interactionKind = interactionKindForNpc(npc, state);
       options.push(makeOption({
         version,
         mode,
         idParts: ['navigate', 'npc', npc.id],
         label: `Go to ${label}`,
-          description: `Navigate to reachable ground beside ${label}.`,
+        description: disabledReason ?? `Navigate to reachable ground beside ${label}.`,
         category: 'navigation',
+        enabled: disabledReason === null,
+        disabledReason: disabledReason ?? undefined,
         action: {
           type: navigationActionType(`npc-${npc.id}`),
           target: npc.id,
           value: navigationValue(state.map.id, stand.x, stand.y, 'npc', stand.finalFacing)
+        },
+        metadata: {
+          navigationKind: 'npc',
+          interactionKind,
+          scriptId: npc.interactScriptId ?? null,
+          trainerType: npc.trainerType ?? null,
+          alreadyInPosition: alreadyThere,
+          routeHint: starterNavigationDisabledReason || rivalNavigationDisabledReason
+            ? 'exit-oaks-lab-trigger-oak'
+            : null
         }
       }));
     }
 
     for (const trigger of state.map.triggers) {
-      if (trigger.activation !== 'interact' || !/sign/iu.test(trigger.scriptId) || !conditionsMatch(trigger, state.scriptRuntime)) {
+      if (trigger.activation !== 'interact' || !conditionsMatch(trigger, state.scriptRuntime)) {
         continue;
       }
       const stand = adjacentStandTile(state, trigger.x, trigger.y);
       if (!stand) {
         continue;
       }
+      const isSign = /sign/iu.test(trigger.scriptId);
+      const label = isSign
+        ? 'sign'
+        : safePublicText(optionLabelFromId(trigger.id.replace(/^.*EventScript[_-]?/iu, '')), 'interaction target');
+      const alreadyThere = alreadyAtNavigationTarget(state, stand.x, stand.y);
+      const disabledReason = alreadyThere
+        ? `Already in position beside this ${label}.`
+        : navigationTileDisabledReason(state, stand.x, stand.y, `this ${label}`);
       options.push(makeOption({
         version,
         mode,
-        idParts: ['navigate', 'sign', trigger.id],
-        label: 'Go to sign',
-          description: 'Navigate to reachable ground beside this sign.',
+        idParts: ['navigate', isSign ? 'sign' : 'trigger', trigger.id, `${trigger.x}`, `${trigger.y}`],
+        label: `Go to ${label}`,
+          description: disabledReason ?? `Navigate to reachable ground beside this ${label}.`,
         category: 'navigation',
+        enabled: disabledReason === null,
+        disabledReason: disabledReason ?? undefined,
         action: {
-          type: navigationActionType(`sign-${trigger.id}`),
+          type: navigationActionType(`sign-${trigger.id}-${trigger.x}-${trigger.y}`),
           target: trigger.id,
           value: navigationValue(state.map.id, stand.x, stand.y, 'sign', stand.finalFacing)
         }
@@ -817,7 +1269,34 @@ export class ActionEnumerator {
           label: `Choose ${starterSpecies}`,
           description: `Inspect the ${starterSpecies} starter ball in front of you.`,
           category: 'interaction',
-          action: { type: 'choose-starter', target: npc.id, value: starterSpecies }
+          action: { type: 'choose-starter', target: npc.id, value: starterSpecies },
+          metadata: {
+            interactionKind: 'starter-choice',
+            starterSpecies,
+            promptTypeAfterAction: 'starter-confirmation',
+            starterSequenceComplete: state.scriptRuntime.flags.has('FLAG_SYS_POKEMON_GET')
+          }
+        }));
+      } else if (starterSpecies && isItemBallNpc(npc)) {
+        const disabledReason = hasSeenGenericStarterBallText(state)
+          ? 'Already saw that the starter balls only contain generic text before Oak starts the choice scene; leave the lab to trigger Oak.'
+          : undefined;
+        options.push(makeOption({
+          version,
+          mode,
+          idParts: ['inspect-starter-ball', npc.id],
+          label: `Inspect ${starterSpecies} ball`,
+          description: disabledReason ?? 'Inspect this starter ball. It will not start starter selection until Oak begins the choice scene.',
+          category: 'interaction',
+          enabled: disabledReason === undefined,
+          disabledReason,
+          action: { type: 'inspect-object', target: npc.id },
+          metadata: {
+            interactionKind: 'dialogue',
+            starterSpecies,
+            promptTypeAfterAction: null,
+            routeHint: disabledReason ? 'exit-oaks-lab-trigger-oak' : null
+          }
         }));
       } else if (npc.itemId) {
         options.push(makeOption({
@@ -827,7 +1306,8 @@ export class ActionEnumerator {
           label: `Pick up ${itemName ?? 'item'}`,
           description: `Collect the item ball in front of you${itemName ? ` containing ${itemName}` : ''}.`,
           category: 'interaction',
-          action: { type: 'pick-up-item', target: npc.id, value: npc.itemId }
+          action: { type: 'pick-up-item', target: npc.id, value: npc.itemId },
+          metadata: { interactionKind: 'item', itemId: npc.itemId }
         }));
       } else if (isItemBallNpc(npc)) {
         options.push(makeOption({
@@ -837,17 +1317,30 @@ export class ActionEnumerator {
           label: 'Inspect item ball',
           description: 'Inspect the item ball in front of you.',
           category: 'interaction',
-          action: { type: 'inspect-object', target: npc.id }
+          action: { type: 'inspect-object', target: npc.id },
+          metadata: { interactionKind: 'item' }
         }));
       } else {
+        const interactionKind = interactionKindForNpc(npc, state);
+        const disabledReason = npc.id === 'LOCALID_OAKS_LAB_RIVAL' && hasSeenOakAbsentRivalText(state)
+          ? "The rival already said Oak is not around; leave Oak's Lab to trigger Oak outside."
+          : undefined;
         options.push(makeOption({
           version,
           mode,
           idParts: ['talk-to', npc.id],
           label: `Talk to ${safePublicText(optionLabelFromId(npc.id), 'person')}`,
-          description: 'Face this nearby person and start their interaction.',
+          description: disabledReason ?? 'Face this nearby person and start their interaction.',
           category: 'interaction',
-          action: { type: `talk-to-${npc.id}`, target: npc.id }
+          enabled: disabledReason === undefined,
+          disabledReason,
+          action: { type: `talk-to-${npc.id}`, target: npc.id },
+          metadata: {
+            interactionKind,
+            scriptId: npc.interactScriptId ?? null,
+            trainerType: npc.trainerType ?? null,
+            routeHint: disabledReason ? 'exit-oaks-lab-trigger-oak' : null
+          }
         }));
       }
     }
@@ -862,7 +1355,8 @@ export class ActionEnumerator {
         label: 'Read sign',
         description: 'Read the signpost or sign in front of you.',
         category: 'interaction',
-        action: { type: 'read-sign' }
+        action: { type: 'read-sign' },
+        metadata: { interactionKind: 'sign' }
       }));
     }
 
@@ -875,7 +1369,8 @@ export class ActionEnumerator {
         label: 'Inspect object',
         description: 'Inspect the object or fixture in front of you.',
         category: 'interaction',
-        action: { type: 'inspect-object' }
+        action: { type: 'inspect-object' },
+        metadata: { interactionKind: 'object' }
       }));
     }
 
@@ -974,8 +1469,10 @@ export class ActionEnumerator {
       }));
     }
 
-    const facingSurfableWater = MetatileBehavior_IsSurfable(targetBehavior) && !MetatileBehavior_IsWaterfall(targetBehavior);
-    if (facingSurfableWater) {
+    const currentTile = playerTile(state.player, state.map);
+    const strandedOnSurfableWater = state.player.avatarMode !== 'surfing'
+      && MetatileAtCoordsIsWaterTile(state.map, currentTile.x, currentTile.y);
+    if (canSetUpFieldMoveSurf(state, targetBehavior) || strandedOnSurfableWater) {
       const hasSurf = hasPartyMove(runtime, 'MOVE_SURF');
       const hasBadge = runtime.flags.has('FLAG_BADGE05_GET');
       options.push(makeOption({
@@ -983,7 +1480,9 @@ export class ActionEnumerator {
         mode,
         idParts: ['use-surf'],
         label: 'Use Surf',
-        description: 'Ask a Pokémon to carry you over the water ahead.',
+        description: strandedOnSurfableWater
+          ? 'Resume surfing while standing on surfable water.'
+          : 'Ask a Pokémon to carry you over the water ahead.',
         category: 'fieldMove',
         enabled: hasSurf && hasBadge,
         disabledReason: !hasSurf
@@ -1015,6 +1514,29 @@ export class ActionEnumerator {
               ? 'Waterfall can only be used while surfing north into a waterfall.'
               : undefined,
         action: { type: 'use-waterfall' }
+      }));
+    }
+
+    if (bagHasItem(runtime, 'ITEM_ESCAPE_ROPE') || state.map.allowEscaping === true) {
+      const hasEscapeRope = bagHasItem(runtime, 'ITEM_ESCAPE_ROPE');
+      const canEscape = state.map.allowEscaping === true;
+      const hasEscapeWarp = runtime.escapeWarp !== null;
+      options.push(makeOption({
+        version,
+        mode,
+        idParts: ['use-escape-rope'],
+        label: 'Use ESCAPE ROPE',
+        description: 'Use an ESCAPE ROPE to return to the saved dungeon entrance.',
+        category: 'fieldMove',
+        enabled: hasEscapeRope && canEscape && hasEscapeWarp,
+        disabledReason: !hasEscapeRope
+          ? 'An ESCAPE ROPE item is required.'
+          : !canEscape
+            ? "OAK: There's a time and place for everything! But not now."
+            : !hasEscapeWarp
+              ? 'No escape warp has been recorded for this dungeon.'
+              : undefined,
+        action: { type: 'use-escape-rope' }
       }));
     }
 
@@ -1050,10 +1572,11 @@ export class ActionEnumerator {
           version,
           mode,
           idParts: ['dialogue-choice', `${index}`, safeLabel],
-          label: `Choose ${safeLabel}`,
+          label: dialogueChoiceLabel(state, rawLabel, index),
           description: `Choose ${choice.kind} option ${index + 1}.`,
           category: 'dialogue',
-          action: { type: `dialogue-choice-${index}`, target: 'dialogue', value: index }
+          action: { type: `dialogue-choice-${index}`, target: 'dialogue', value: index },
+          metadata: dialogueChoiceMetadata(state, index)
         });
       });
 
@@ -1065,14 +1588,15 @@ export class ActionEnumerator {
             label: 'Cancel dialogue choice',
             description: 'Leave this choice without choosing one listed answer.',
             category: 'dialogue',
-            action: { type: 'dialogue-cancel', target: 'dialogue' }
+            action: { type: 'dialogue-cancel', target: 'dialogue' },
+            metadata: { promptType: promptTypeForDialogue(state), choiceIndex: choice.cancelValue }
           }));
       }
 
       return options;
     }
 
-    return [
+    const options = [
       makeOption({
         version,
         mode,
@@ -1083,6 +1607,7 @@ export class ActionEnumerator {
         action: { type: 'dialogue-continue', target: 'dialogue' }
       })
     ];
+    return options;
   }
 
   private enumerateMenu(state: GameRuntimeState, version: number, mode: TextApiMode): TextApiOption[] {
@@ -1476,6 +2001,47 @@ export class ActionEnumerator {
         action: { type: 'confirm', target: 'shop' }
       })];
     }
+    if (shop.mode === 'sellList') {
+      return getBagVisibleRows(state.scriptRuntime.bag).map((entry, index) => {
+          if (!entry.itemId) {
+            return makeOption({
+              version,
+              mode,
+              idParts: ['shop', 'sell', 'cancel'],
+              label: 'Stop selling',
+              description: 'Return to the shop main menu.',
+              category: 'shop',
+              action: { type: 'cancel', target: 'shop' }
+            });
+          }
+          const definition = getItemDefinition(entry.itemId);
+          const salePrice = Math.floor(definition.price / 2);
+          const enabled = definition.price > 0;
+          return makeOption({
+            version,
+            mode,
+            idParts: ['shop', 'sell', `${index}`, entry.itemId],
+            label: `Sell ${entry.label} - ¥${salePrice}`,
+            description: `${entry.label} in ${getBagPocketLabel(state.scriptRuntime.bag.selectedPocket)}. Quantity: ${entry.quantity ?? 1}.`,
+            category: 'shopItem',
+            enabled,
+            disabledReason: enabled ? undefined : 'The shop will not buy this item.',
+            action: { type: 'choose', target: 'bagItem', value: index }
+          });
+        });
+    }
+    if (shop.mode === 'sellQuantity') {
+      const item = shop.currentItemId ? getItemDefinition(shop.currentItemId).name : 'item';
+      return [makeOption({
+        version,
+        mode,
+        idParts: ['shop', 'sell-quantity', item],
+        label: `Sell ${shop.quantity} ${item}`,
+        description: `Confirm quantity ${shop.quantity} of maximum ${shop.maxQuantity}. Player money: ¥${money}.`,
+        category: 'shopQuantity',
+        action: { type: 'confirm', target: 'shop' }
+      })];
+    }
     if (shop.mode === 'buyConfirm' || shop.mode === 'sellConfirm') {
       return ['Yes', 'No'].map((label, index) => makeOption({
         version,
@@ -1501,12 +2067,24 @@ export class ActionEnumerator {
   private enumerateBattle(state: GameRuntimeState, version: number, mode: TextApiMode): TextApiOption[] {
     const battle = state.battle;
 
+    if (battle.phase === 'intro') {
+      return [makeOption({
+        version,
+        mode,
+        idParts: ['intro', 'continue'],
+        label: 'Continue battle intro',
+        description: 'Advance the battle intro until the next battle decision is available.',
+        category: 'battleMessage',
+        action: { type: 'battleContinue', target: 'battleIntro' }
+      })];
+    }
+
     if (battle.phase === 'script') {
       const pending = battle.queuedMessages.length + battle.vm.pendingMessages.length;
       return [makeOption({
         version,
         mode,
-        idParts: ['battle', 'message', 'continue'],
+        idParts: ['message', 'continue'],
         label: pending > 0 ? 'Continue battle message' : 'Continue battle script',
         description: pending > 0
           ? 'Acknowledge the pending battle message and continue battle flow.'
@@ -1528,7 +2106,7 @@ export class ActionEnumerator {
       return [makeOption({
         version,
         mode,
-        idParts: ['battle', 'aftermath', 'continue'],
+        idParts: ['aftermath', 'continue'],
         label: 'Continue after battle',
         description: resultParts,
         category: 'battleAftermath',
@@ -1544,7 +2122,7 @@ export class ActionEnumerator {
         makeOption({
           version,
           mode,
-          idParts: ['battle', 'shift', 'yes'],
+          idParts: ['shift', 'yes'],
           label: 'Switch Pokémon before opponent sends out',
           description: opponent
             ? `Choose a replacement before the opponent sends out ${opponent.species}.`
@@ -1555,7 +2133,7 @@ export class ActionEnumerator {
         makeOption({
           version,
           mode,
-          idParts: ['battle', 'shift', 'no'],
+          idParts: ['shift', 'no'],
           label: 'Keep current Pokémon in battle',
           description: opponent
             ? `Do not switch before the opponent sends out ${opponent.species}.`
@@ -1567,20 +2145,33 @@ export class ActionEnumerator {
     }
 
     if (battle.phase === 'moveSelect') {
-      return battle.moves.map((move, index) => {
+      const moveOptions = battle.moves.map((move, index) => {
         const disabledReason = moveDisabledReason(battle, move);
         return makeOption({
           version,
           mode,
-          idParts: ['battle', 'move', `${index}`, move.id],
+          idParts: ['move', `${index}`, move.id],
           label: `Use ${move.name}`,
-          description: `${move.name}. Type: ${formatPokemonType(move.type)}. PP: ${move.ppRemaining}/${move.pp}.`,
+          description: `${move.name}. Type: ${formatPokemonType(move.type)}. Power: ${move.power}. Category: ${battleMoveCategory(move)}. Effectiveness: ${move.power > 0 ? calculateTypeEffectiveness(move.type, (battle.opponentSide.party[battle.opponentSide.activePartyIndexes[0] ?? 0] ?? battle.wildMon).types) : 1}x. PP: ${move.ppRemaining}/${move.pp}.`,
           category: 'battleMove',
           enabled: disabledReason === undefined,
           disabledReason,
-          action: { type: 'battleMove', target: 'battleMove', value: index }
+          action: { type: 'battleMove', target: 'battleMove', value: index },
+          metadata: battleMoveMetadata(battle, move, index)
         });
       });
+      if (moveOptions.length > 0 && moveOptions.every((option) => !option.enabled)) {
+        return [makeOption({
+          version,
+          mode,
+          idParts: ['move', 'struggle'],
+          label: 'Use Struggle',
+          description: 'No selectable moves remain; use Struggle.',
+          category: 'battleMove',
+          action: { type: 'battleMove', target: 'battleMove', value: battle.selectedMoveIndex }
+        })];
+      }
+      return moveOptions;
     }
 
     if (battle.phase === 'bagSelect') {
@@ -1590,7 +2181,7 @@ export class ActionEnumerator {
           .map((choice, index) => makeOption({
             version,
             mode,
-            idParts: ['battle', 'bag', `${index}`, choice.itemId ?? choice.label],
+            idParts: ['bag', `${index}`, choice.itemId ?? choice.label],
             label: `Use ${choice.label}`,
             description: battleItemDescription(choice),
             category: 'battleBag',
@@ -1599,7 +2190,7 @@ export class ActionEnumerator {
         makeOption({
           version,
           mode,
-          idParts: ['battle', 'bag', 'cancel'],
+          idParts: ['bag', 'cancel'],
           label: 'Close battle Bag',
           description: 'Return to the battle command choices without using an item.',
           category: 'battleBag',
@@ -1608,15 +2199,43 @@ export class ActionEnumerator {
       ];
     }
 
+    if (battle.phase === 'itemTargetSelect') {
+      return [
+        ...battle.party.map((pokemon, index) => {
+          const disabledReason = itemTargetDisabledReason(battle, pokemon);
+          return makeOption({
+            version,
+            mode,
+            idParts: ['item-target', `${index}`, pokemon.species],
+            label: `Use on ${pokemon.species}`,
+            description: `${pokemon.species}, level ${pokemon.level}, HP ${pokemon.hp}/${pokemon.maxHp}.`,
+            category: 'battleItemTarget',
+            enabled: disabledReason === undefined,
+            disabledReason,
+            action: { type: 'battleItemTarget', target: 'battleItemTarget', value: index }
+          });
+        }),
+        makeOption({
+          version,
+          mode,
+          idParts: ['item-target', 'cancel'],
+          label: 'Cancel item target',
+          description: 'Return to the battle Bag without using the item.',
+          category: 'battleItemTarget',
+          action: { type: 'battleCancel', target: 'battleItemTarget' }
+        })
+      ];
+    }
+
     if (battle.phase === 'partySelect') {
       const forcedReplacement = battle.playerMon.hp <= 0;
-      return battle.party.map((pokemon, index) => {
+      const partyOptions = battle.party.map((pokemon, index) => {
         const disabledReason = partyDisabledReason(battle, pokemon, index);
         const active = activePartyIndexes(battle).has(index);
         return makeOption({
           version,
           mode,
-          idParts: ['battle', 'party', `${index}`, pokemon.species],
+          idParts: ['party', `${index}`, pokemon.species],
           label: active ? `Review active ${pokemon.species}` : `Switch to ${pokemon.species}`,
           description: `${pokemon.species}, level ${pokemon.level}, HP ${pokemon.hp}/${pokemon.maxHp}.${forcedReplacement ? ' A replacement is required because the active Pokémon fainted.' : ''}`,
           category: forcedReplacement ? 'battleReplacement' : 'battleParty',
@@ -1625,6 +2244,18 @@ export class ActionEnumerator {
           action: { type: active ? 'battleViewParty' : 'battlePartySwitch', target: 'battleParty', value: index }
         });
       });
+      if (!forcedReplacement) {
+        partyOptions.push(makeOption({
+          version,
+          mode,
+          idParts: ['party', 'cancel'],
+          label: 'Cancel party selection',
+          description: 'Return to battle commands.',
+          category: 'battleParty',
+          action: { type: 'battleCancel', target: 'battleParty' }
+        }));
+      }
+      return partyOptions;
     }
 
     const inCommandPhase = battle.phase === 'command';
@@ -1653,7 +2284,7 @@ export class ActionEnumerator {
       return makeOption({
         version,
         mode,
-        idParts: ['battle', `${index}`, battleCommandActionType(command)],
+        idParts: [`${index}`, battleCommandActionType(command)],
         label: commandLabel(command),
         description: commandDescription(command),
         category: isSafariBattle(battle) ? 'battleSafariCommand' : 'battleCommand',

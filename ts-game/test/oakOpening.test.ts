@@ -7,6 +7,7 @@ import {
   runScriptById,
   setScriptVar
 } from '../src/game/scripts';
+import { createBattlePokemonFromSpecies } from '../src/game/battle';
 import { completeFieldTextPrinter } from '../src/game/decompFieldMessageBox';
 import {
   getDecompMapScript2Entries,
@@ -267,10 +268,60 @@ describe('Oak opening flow', () => {
 
     expect(runtime.party).toHaveLength(1);
     expect(runtime.party[0]?.species).toBe('CHARMANDER');
+    expect(runtime.party[0]).toEqual(expect.objectContaining({
+      maxHp: 18,
+      attack: 10,
+      defense: 9,
+      speed: 11,
+      spAttack: 11,
+      spDefense: 10,
+      catchRate: 45,
+      types: ['fire']
+    }));
     expect(runtime.vars.VAR_STARTER_MON).toBe(2);
     expect(runtime.vars.VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB).toBe(3);
     expect(runtime.flags.has('FLAG_HIDE_CHARMANDER_BALL')).toBe(true);
     expect(runtime.flags.has('FLAG_HIDE_SQUIRTLE_BALL')).toBe(true);
+  });
+
+  test('Bulbasaur starter uses species-derived field stats and typing', () => {
+    const runtime = createScriptRuntimeState();
+    const player = createPlayer();
+    const dialogue = createDialogueState();
+    const npcs = createMapNpcs(loadPalletTownProfessorOaksLabMap());
+    runtime.party = [];
+    setScriptVar(runtime, 'VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB', 2);
+
+    runScriptById('PalletTown_ProfessorOaksLab_EventScript_BulbasaurBall', {
+      runtime,
+      player,
+      dialogue,
+      speakerId: 'LOCALID_BULBASAUR_BALL',
+      npcs
+    });
+    runUntil(dialogue, runtime, player, npcs, () => dialogue.choice !== null);
+    tickScript(dialogue, runtime, player, npcs, pressA);
+    runUntil(
+      dialogue,
+      runtime,
+      player,
+      npcs,
+      () => dialogue.choice?.options.join(',') === 'YES,NO'
+    );
+    tickScript(dialogue, runtime, player, npcs, pressA);
+
+    const expected = createBattlePokemonFromSpecies('BULBASAUR', 5);
+    expect(runtime.party[0]).toEqual(expect.objectContaining({
+      species: 'BULBASAUR',
+      maxHp: expected.maxHp,
+      attack: expected.attack,
+      defense: expected.defense,
+      speed: expected.speed,
+      spAttack: expected.spAttack,
+      spDefense: expected.spDefense,
+      catchRate: expected.catchRate,
+      types: expected.types
+    }));
   });
 
   test('rival battle trigger resumes the decompiled post-battle script after loss', () => {

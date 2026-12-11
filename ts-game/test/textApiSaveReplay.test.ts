@@ -27,7 +27,9 @@ const publicRuntimeSummary = (session: Session) => {
     player: {
       x: state.player.position.x,
       y: state.player.position.y,
-      facing: state.player.facing
+      facing: state.player.facing,
+      avatarMode: state.player.avatarMode ?? 'normal',
+      avatarGraphicsMode: state.player.avatarGraphicsMode ?? 'normal'
     },
     flags: [...state.scriptRuntime.flags].sort(),
     consumedTriggerIds: [...state.scriptRuntime.consumedTriggerIds].sort()
@@ -89,6 +91,24 @@ describe('Text API save blobs and replay traces', () => {
 
     expect(publicRuntimeSummary(target)).toEqual(publicRuntimeSummary(source));
     expect(target.version).toBe(2);
+  });
+
+  it('preserves player avatar state in text API save blobs', () => {
+    const manager = createManager();
+    const source = manager.createSession();
+    const target = manager.createSession();
+
+    const sourceState = source.gameSession.getRuntimeState();
+    sourceState.player.avatarMode = 'surfing';
+    sourceState.player.avatarGraphicsMode = 'surf';
+    sourceState.player.avatarFlags = 8;
+
+    manager.importSaveBlob(target.id, manager.exportSaveBlob(source.id));
+
+    const targetPlayer = target.gameSession.getRuntimeState().player;
+    expect(targetPlayer.avatarMode).toBe('surfing');
+    expect(targetPlayer.avatarGraphicsMode).toBe('surf');
+    expect(targetPlayer.avatarFlags).toBe(8);
   });
 
   it('records deterministic per-session action logs', () => {

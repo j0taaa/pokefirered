@@ -7,7 +7,7 @@ import type { GameRuntimeState, GameSession } from '../src/core/gameSession';
 import { createMapNpcs } from '../src/game/npc';
 import { loadPalletTownProfessorOaksLabMap } from '../src/world/mapSource';
 
-const RAW_CONTROL_PATTERN = /(^|[^a-z0-9])((?:press|tap|hold|use)\s+(?:a|b|start|select|up|down|left|right)|(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|button|key)(?=$|[^a-z0-9])/iu;
+const RAW_CONTROL_PATTERN = /(^|[^a-z0-9])((?:press|tap|hold)\s+(?:a|b|start|select|up|down|left|right)|use\s+(?:the\s+)?(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|(?:a|b|start|select|up|down|left|right)\s+(?:button|key)|button)(?=$|[^a-z0-9])/iu;
 
 const createSession = () => {
   const manager = new SessionManager({ createId: () => `action-test-${Math.random().toString(16).slice(2)}` });
@@ -165,6 +165,74 @@ describe('Text API semantic actions', () => {
     manager.deleteSession(session.id);
   });
 
+  it('only exposes dialogue continuation while a field script is showing active dialogue', () => {
+    const { manager, session } = createSession();
+    const base = session.gameSession.getRuntimeState();
+    const dialogueState = withState(base, {
+      dialogue: {
+        ...base.dialogue,
+        active: true,
+        text: 'The ceremony continues.',
+        queue: ['The ceremony continues.'],
+        queueIndex: 0,
+        scriptSession: { id: 'pokemon-league-hall-of-fame' } as unknown as typeof base.dialogue.scriptSession
+      }
+    });
+    const options = new ActionEnumerator().enumerate(fakeSessionForState(dialogueState, 16));
+
+    expect(options).toEqual([
+      expect.objectContaining({
+        id: 'v16:dialogue:continue',
+        label: 'Continue dialogue',
+        category: 'dialogue',
+        action: expect.objectContaining({ type: 'dialogue-continue', target: 'dialogue' })
+      })
+    ]);
+
+    manager.deleteSession(session.id);
+  });
+
+  it('adds prompt metadata and contextual labels to starter and nickname confirmations', () => {
+    const { manager, session } = createSession();
+    const base = session.gameSession.getRuntimeState();
+    const starterState = withState(base, {
+      dialogue: {
+        ...base.dialogue,
+        active: true,
+        text: 'So! You want the grass POKéMON, BULBASAUR?',
+        queue: ['So! You want the grass POKéMON, BULBASAUR?'],
+        queueIndex: 0,
+        choice: { kind: 'yesno', options: ['YES', 'NO'], selectedIndex: 0, columns: 1, tilemapLeft: 0, tilemapTop: 0, cancelValue: 0, ignoreCancel: false, wrapAround: false },
+        scriptSession: { rootScriptId: 'PalletTown_ProfessorOaksLab_EventScript_BulbasaurBall', currentLabel: 'PalletTown_ProfessorOaksLab_EventScript_BulbasaurBall' } as unknown as typeof base.dialogue.scriptSession
+      }
+    });
+    const starterOptions = new ActionEnumerator().enumerate(fakeSessionForState(starterState, 17));
+
+    expect(starterOptions[0]).toEqual(expect.objectContaining({
+      label: 'Yes, choose this starter',
+      metadata: expect.objectContaining({ promptType: 'starter-confirmation', recommendedForRoute: 'yes-to-confirm-starter' })
+    }));
+
+    const nicknameState = withState(base, {
+      dialogue: {
+        ...base.dialogue,
+        active: true,
+        text: 'Would you like to give a nickname to this CHARMANDER?',
+        queue: ['Would you like to give a nickname to this CHARMANDER?'],
+        queueIndex: 0,
+        choice: { kind: 'yesno', options: ['YES', 'NO'], selectedIndex: 0, columns: 1, tilemapLeft: 0, tilemapTop: 0, cancelValue: 0, ignoreCancel: false, wrapAround: false }
+      }
+    });
+    const nicknameOptions = new ActionEnumerator().enumerate(fakeSessionForState(nicknameState, 18));
+
+    expect(nicknameOptions[1]).toEqual(expect.objectContaining({
+      label: 'No, keep the default name',
+      metadata: expect.objectContaining({ promptType: 'nickname-confirmation', recommendedForRoute: 'no-to-skip-nickname' })
+    }));
+
+    manager.deleteSession(session.id);
+  });
+
   it('prioritizes choosing a starter over navigating to the same starter ball', () => {
     const { manager, session } = createSession();
     const base = session.gameSession.getRuntimeState();
@@ -203,7 +271,10 @@ describe('Text API semantic actions', () => {
       category: 'interaction',
       action: expect.objectContaining({ type: 'choose-starter', target: 'LOCALID_BULBASAUR_BALL' })
     }));
-    expect(bulbasaurOptions.some((option) => option.category === 'navigation')).toBe(true);
+    const starterNavigation = options.filter((option) =>
+      option.category === 'navigation' && /LOCALID_(BULBASAUR|SQUIRTLE|CHARMANDER)_BALL/u.test(`${option.action.target ?? ''}`)
+    );
+    expect(starterNavigation.some((option) => option.enabled)).toBe(false);
 
     const result = new ActionExecutor().execute(fakeSession, bulbasaurOptions[0]!.id, 14);
     expect(result.status).toBe(200);
@@ -220,6 +291,72 @@ describe('Text API semantic actions', () => {
     });
     const beforeSceneOptions = new ActionEnumerator().enumerate(fakeSessionForState(beforeStarterScene, 15));
     expect(beforeSceneOptions.some((option) => option.action.type === 'choose-starter')).toBe(false);
+
+    manager.deleteSession(session.id);
+  });
+
+  it('disables repeated non-progress Oak Lab starter ball and rival interactions', () => {
+    const { manager, session } = createSession();
+    const base = session.gameSession.getRuntimeState();
+    const map = loadPalletTownProfessorOaksLabMap();
+    const npcs = createMapNpcs(map);
+    const genericStarterState = withState(base, {
+      map,
+      npcs,
+      player: {
+        ...base.player,
+        position: { x: 8 * map.tileSize, y: 5 * map.tileSize },
+        currentTile: { x: 8, y: 5 },
+        previousTile: { x: 8, y: 5 },
+        facing: 'up',
+        moving: false
+      },
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        lastScriptId: 'PalletTown_ProfessorOaksLab_EventScript_BulbasaurBall',
+        vars: {
+          ...base.scriptRuntime.vars,
+          VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB: 0
+        }
+      }
+    });
+    const genericOptions = new ActionEnumerator().enumerate(fakeSessionForState(genericStarterState, 19));
+    const inspectStarter = genericOptions.find((option) => option.action.target === 'LOCALID_BULBASAUR_BALL' && option.category === 'interaction');
+
+    expect(inspectStarter).toEqual(expect.objectContaining({
+      enabled: false,
+      disabledReason: expect.stringContaining('Already saw')
+    }));
+
+    const rivalState = withState(base, {
+      map,
+      npcs,
+      player: {
+        ...base.player,
+        position: { x: 5 * map.tileSize, y: 5 * map.tileSize },
+        currentTile: { x: 5, y: 5 },
+        previousTile: { x: 5, y: 5 },
+        facing: 'up',
+        moving: false
+      },
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        lastScriptId: 'PalletTown_ProfessorOaksLab_EventScript_Rival',
+        vars: {
+          ...base.scriptRuntime.vars,
+          VAR_MAP_SCENE_PALLET_TOWN_PROFESSOR_OAKS_LAB: 0
+        }
+      }
+    });
+    const rivalOptions = new ActionEnumerator().enumerate(fakeSessionForState(rivalState, 20));
+    const talkRival = rivalOptions.find((option) => option.action.type === 'talk-to-LOCALID_OAKS_LAB_RIVAL');
+    const exitLab = rivalOptions.find((option) => option.category === 'navigation' && option.action.target === 'MAP_PALLET_TOWN');
+
+    expect(talkRival).toEqual(expect.objectContaining({
+      enabled: false,
+      disabledReason: expect.stringContaining('leave Oak')
+    }));
+    expect(exitLab).toEqual(expect.objectContaining({ enabled: true }));
 
     manager.deleteSession(session.id);
   });

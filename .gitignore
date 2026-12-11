@@ -68,3 +68,4 @@ build-cmake-*/
 .toolchains/
 CMakeLists.txt
 compile_commands.json
+.playwright-mcp/

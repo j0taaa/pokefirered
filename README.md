@@ -69,6 +69,8 @@ npm run api:start -- --port 3000
 
 See [ts-game/README.md](ts-game/README.md#text-api-node-rest) for the endpoint list, curl examples, and verification commands.
 
+The browser benchmark client is available from the Vite dev server at `/api.html`. Run the API server and UI server in separate terminals, then open `http://127.0.0.1:5173/api.html`; the page discovers active API sessions, can create and switch between multiple session IDs, play using returned semantic options, and live-refresh badges, party, location, mode, and Hall of Fame state while an AI uses the REST API directly. The text API also exposes session-level link pairing endpoints for cable/wireless/e-Reader readiness, status monitoring, Mystery Gift payloads, e-Reader payloads, semantic trades, link battle result records, Union Room interaction records, semantic Celadon Game Corner slot-machine play, Game Corner prize redemption, Teachy TV playback, Pokémon Jump, Dodrio Berry Picking, and Berry Crush summaries.
+
 Browser route verification (Playwright):
 
 ```bash

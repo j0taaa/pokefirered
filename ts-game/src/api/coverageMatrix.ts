@@ -37,6 +37,7 @@ export const REQUIRED_TEXT_API_CATEGORIES = [
   'shop',
   'Pokémon Center',
   'Pokédex',
+  'trainer card',
   'options',
   'save',
   'battle commands',
@@ -45,7 +46,12 @@ export const REQUIRED_TEXT_API_CATEGORIES = [
   'battle party',
   'battle run/Safari',
   'dialogue choices',
-  'locked states'
+  'scripted services',
+  'link/multiplayer',
+  'postgame facilities',
+  'minigames/casino',
+  'locked states',
+  'benchmark session monitoring'
 ] as const;
 
 export type RequiredTextApiCategory = typeof REQUIRED_TEXT_API_CATEGORIES[number];
@@ -164,6 +170,14 @@ export const TEXT_API_COVERAGE_MATRIX: readonly CoverageMatrixEntry[] = [
     evidence: ['POKéDEX START menu entry', 'generic panel row choices']
   },
   {
+    category: 'trainer card',
+    provider: 'ActionEnumerator.enumerateMenu',
+    testFile: 'test/textApiMenus.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: ['PLAYER START menu entry', 'summary panel rows expose badges, money, play time, and location']
+  },
+  {
     category: 'options',
     provider: 'ActionEnumerator.enumerateOptions',
     testFile: 'test/textApiMenus.test.ts',
@@ -228,12 +242,76 @@ export const TEXT_API_COVERAGE_MATRIX: readonly CoverageMatrixEntry[] = [
     evidence: ['yes/no choices', 'multichoice labels', 'dialogue cancel']
   },
   {
+    category: 'scripted services',
+    provider: 'ActionEnumerator.enumerateDialogue + enumerateMenu + enumerateParty',
+    testFile: 'test/textApiFieldInteractions.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: [
+      'Generic dialogue choices and party panels expose required interaction primitives',
+      'Postgame text API trace marks daycare, in-game trades, move tutor/relearner, fossil lab, and Game Corner prize flows',
+      'Decomp script tests verify service-side inventory, party, flag, and move effects'
+    ]
+  },
+  {
+    category: 'link/multiplayer',
+    provider: 'TextApiServer link endpoints + browserLink runtime',
+    testFile: 'test/textApiServer.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: [
+      'Text API can pair independent sessions into shared link rooms and expose waiting, ready, established, failed, and canceled statuses',
+      'Mystery Gift and e-Reader payload transfers are exposed through semantic link endpoints',
+      'Semantic link trades swap session party Pokémon and update Pokédex state',
+      'Semantic link battle results update link battle win/loss/draw stats',
+      'Semantic Union Room interactions update Union Room save bookkeeping'
+    ]
+  },
+  {
+    category: 'postgame facilities',
+    provider: 'ActionEnumerator.enumerateSemanticNavigation + enumerateDialogue',
+    testFile: 'test/textApiCoverage.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: [
+      'All maps are registered and navigable at the map/warp layer',
+      'Postgame text API trace marks Trainer Tower, Sevii postgame events, Mystery Gift delivery paths, and legendary/event island flows',
+      'Decomp tests cover Trainer Tower records, Sevii map topology, legendary battle setup, and event-island field effects'
+    ]
+  },
+  {
+    category: 'minigames/casino',
+    provider: 'TextApiServer casino/minigame endpoints + decomp slot, jump, Dodrio, and Berry Crush runtimes',
+    testFile: 'test/textApiServer.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: [
+      'Celadon Game Corner slot-machine rounds are exposed as semantic API actions and synchronize runtime coins',
+      'Celadon Game Corner prize redemption is exposed for item, TM, and Pokémon rewards with coin, bag, party, and Pokédex updates',
+      'Teachy TV lessons are exposed as semantic text playback',
+      'Pokémon Jump, Dodrio Berry Picking, and Berry Crush play summaries are exposed through semantic API endpoints',
+      'Dodrio Berry Picking and Pokémon Jump award eligible berry prizes into the session Berry Pouch',
+      'Berry Crush consumes session Berry Pouch items when supplied and awards save-backed Berry Powder'
+    ]
+  },
+  {
     category: 'locked states',
     provider: 'ActionEnumerator.enumerate + waitOption',
     testFile: 'test/textApiActions.test.ts',
     status: 'covered',
     required: true,
     evidence: ['transition wait', 'field action wait/cancel', 'trainer-see wait', 'script lock wait']
+  },
+  {
+    category: 'benchmark session monitoring',
+    provider: 'TextApiServer GET /sessions + api.html live polling',
+    testFile: 'test/textApiServer.test.ts',
+    status: 'covered',
+    required: true,
+    evidence: [
+      'GET /sessions lists externally-created sessions',
+      'api.html live polling follows direct REST API progress in real time'
+    ]
   }
 ] as const;
 

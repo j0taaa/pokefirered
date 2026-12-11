@@ -1,3 +1,5 @@
+import { getDecompBattleMove } from './decompBattleData';
+
 export type FieldPokemonStatus = 'none' | 'poison';
 
 export interface FieldPokemonEvs {
@@ -147,6 +149,11 @@ export const getFieldPokemonDisplayName = (pokemon: FieldPokemon): string =>
 export const healFieldPokemon = (pokemon: FieldPokemon): void => {
   pokemon.hp = pokemon.maxHp;
   pokemon.status = 'none';
+  if (pokemon.moves) {
+    pokemon.movePpRemaining = pokemon.moves.map((moveId, index) =>
+      getDecompBattleMove(moveId)?.pp ?? pokemon.movePpRemaining?.[index] ?? 0
+    );
+  }
 };
 
 export const healParty = (party: FieldPokemon[]): void => {

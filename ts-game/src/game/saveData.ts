@@ -41,12 +41,16 @@ export interface SaveSnapshot {
     x: number;
     y: number;
     facing: PlayerState['facing'];
+    avatarMode?: PlayerState['avatarMode'];
+    avatarGraphicsMode?: PlayerState['avatarGraphicsMode'];
+    avatarFlags?: number;
   };
   runtime: {
     vars: Record<string, number>;
     stringVars: Record<string, string>;
     flags: string[];
     consumedTriggerIds: string[];
+    gameStats?: ScriptRuntimeState['gameStats'];
     startMenu: ScriptRuntimeState['startMenu'];
     options: ScriptRuntimeState['options'];
     specialSaveWarpFlags: number;
@@ -64,6 +68,7 @@ export interface SaveSnapshot {
     newGame?: ScriptRuntimeState['newGame'];
     roamer?: ScriptRuntimeState['roamer'];
     dynamicWarp?: ScriptRuntimeState['dynamicWarp'];
+    escapeWarp?: ScriptRuntimeState['escapeWarp'];
     fameChecker?: ScriptRuntimeState['fameChecker'];
     fieldAudio?: Pick<ScriptRuntimeState['fieldAudio'], 'currentMapMusic' | 'nextMapMusic' | 'savedMusic' | 'defaultMapMusic' | 'mapMusicState'>;
   };
@@ -77,6 +82,12 @@ export interface SaveOperationResult {
 
 const isFacing = (value: unknown): value is PlayerState['facing'] =>
   value === 'up' || value === 'down' || value === 'left' || value === 'right';
+
+const isAvatarMode = (value: unknown): value is PlayerState['avatarMode'] =>
+  value === 'normal' || value === 'machBike' || value === 'acroBike' || value === 'surfing' || value === 'underwater';
+
+const isAvatarGraphicsMode = (value: unknown): value is PlayerState['avatarGraphicsMode'] =>
+  value === 'normal' || value === 'bike' || value === 'surf' || value === 'underwater' || value === 'fieldMove' || value === 'fish' || value === 'vsSeeker';
 
 const isStartMenuMode = (value: unknown): value is ScriptRuntimeState['startMenu']['mode'] =>
   value === 'normal' || value === 'safari' || value === 'link' || value === 'unionRoom';
@@ -388,13 +399,17 @@ export const createSaveSnapshot = (
     player: {
       x: player.position.x,
       y: player.position.y,
-      facing: player.facing
+      facing: player.facing,
+      avatarMode: player.avatarMode,
+      avatarGraphicsMode: player.avatarGraphicsMode,
+      avatarFlags: player.avatarFlags
     },
     runtime: {
       vars,
       stringVars: { ...runtime.stringVars },
       flags: [...runtime.flags],
       consumedTriggerIds: [...runtime.consumedTriggerIds],
+      gameStats: { ...runtime.gameStats },
       startMenu: { ...runtime.startMenu },
       options: { ...runtime.options },
       specialSaveWarpFlags: runtime.specialSaveWarpFlags,
@@ -416,6 +431,7 @@ export const createSaveSnapshot = (
       newGame: cloneDecompNewGameState(runtime.newGame),
       roamer: cloneRoamerRuntime(runtime.roamer),
       dynamicWarp: runtime.dynamicWarp ? { ...runtime.dynamicWarp } : null,
+      escapeWarp: runtime.escapeWarp ? { ...runtime.escapeWarp } : null,
       fameChecker: cloneFameChecker(runtime.fameChecker),
       fieldAudio: {
         currentMapMusic: runtime.fieldAudio.currentMapMusic,
@@ -544,6 +560,10 @@ const parseSaveSnapshot = (raw: unknown): SaveSnapshot | null => {
     return null;
   }
 
+  if (runtime.escapeWarp !== undefined && !isDynamicWarp(runtime.escapeWarp)) {
+    return null;
+  }
+
   if (runtime.fameChecker !== undefined && !isFameChecker(runtime.fameChecker)) {
     return null;
   }
@@ -567,6 +587,9 @@ const parseSaveSnapshot = (raw: unknown): SaveSnapshot | null => {
       stringVars: { ...((runtime.stringVars as Record<string, string> | undefined) ?? {}) },
       flags: [...(runtime.flags as string[])],
       consumedTriggerIds: [...(runtime.consumedTriggerIds as string[])],
+      gameStats: isObjectWithNumberValues(runtime.gameStats)
+        ? { ...(runtime.gameStats as Record<string, number>) }
+        : { GAME_STAT_ENTERED_HOF: 0 },
       startMenu: {
         mode: startMenu.mode,
         playerName: startMenu.playerName,
@@ -695,6 +718,21 @@ export const applySaveSnapshot = (
   player.position.y = snapshot.player.y;
   player.facing = snapshot.player.facing;
   clearPlayerMovement(player);
+  player.avatarMode = isAvatarMode(snapshot.player.avatarMode) ? snapshot.player.avatarMode : 'normal';
+  player.avatarGraphicsMode = isAvatarGraphicsMode(snapshot.player.avatarGraphicsMode)
+    ? snapshot.player.avatarGraphicsMode
+    : player.avatarMode === 'surfing'
+      ? 'surf'
+      : player.avatarMode === 'machBike' || player.avatarMode === 'acroBike'
+        ? 'bike'
+        : player.avatarMode === 'underwater'
+          ? 'underwater'
+          : 'normal';
+  if (Number.isInteger(snapshot.player.avatarFlags)) {
+    player.avatarFlags = snapshot.player.avatarFlags;
+  } else {
+    delete player.avatarFlags;
+  }
 
   runtime.vars = { ...snapshot.runtime.vars };
   runtime.stringVars = {
@@ -706,6 +744,10 @@ export const applySaveSnapshot = (
   };
   runtime.flags = new Set<string>(snapshot.runtime.flags);
   runtime.consumedTriggerIds = new Set<string>(snapshot.runtime.consumedTriggerIds);
+  runtime.gameStats = {
+    GAME_STAT_ENTERED_HOF: 0,
+    ...(snapshot.runtime.gameStats ?? {})
+  };
   runtime.startMenu = { ...snapshot.runtime.startMenu };
   runtime.options = { ...snapshot.runtime.options };
   runtime.specialSaveWarpFlags = snapshot.runtime.specialSaveWarpFlags;
@@ -733,6 +775,9 @@ export const applySaveSnapshot = (
   }
   if (snapshot.runtime.dynamicWarp !== undefined) {
     runtime.dynamicWarp = snapshot.runtime.dynamicWarp ? { ...snapshot.runtime.dynamicWarp } : null;
+  }
+  if (snapshot.runtime.escapeWarp !== undefined) {
+    runtime.escapeWarp = snapshot.runtime.escapeWarp ? { ...snapshot.runtime.escapeWarp } : null;
   }
   if (snapshot.runtime.fameChecker) {
     runtime.fameChecker = cloneFameChecker(snapshot.runtime.fameChecker);

@@ -148,9 +148,17 @@ const resolveWarpArrivalTile = (
     y: arrivalTile.y + direction.y
   };
 
-  return blockedDestinationTile && isWalkableAtTile(destinationMap, fallbackTile.x, fallbackTile.y)
-    ? fallbackTile
-    : arrivalTile;
+  if (!blockedDestinationTile) {
+    return arrivalTile;
+  }
+  if (isWalkableAtTile(destinationMap, fallbackTile.x, fallbackTile.y)) {
+    return fallbackTile;
+  }
+  if (isWalkableAtTile(destinationMap, destinationWarp.x, destinationWarp.y)) {
+    return { x: destinationWarp.x, y: destinationWarp.y };
+  }
+
+  return arrivalTile;
 };
 
 const resolveDestinationWarp = (
@@ -214,7 +222,7 @@ export const findWarpAtTile = (map: TileMap, tileX: number, tileY: number, eleva
   map.warps.find((warp) =>
     warp.x === tileX
     && warp.y === tileY
-    && (warp.elevation === elevation || warp.elevation === 0 || elevation === 0)
+    && (warp.elevation === elevation || warp.elevation === 0)
   ) ?? null;
 
 export const MetatileBehavior_IsWarpDoor = (behavior: number): boolean => behavior === MB_WARP_DOOR;
@@ -406,7 +414,8 @@ export const resolveCurrentTileWarpTransition = (
   dynamicWarp?: DynamicWarpDestination | null
 ): WarpTransition => {
   const playerTile = getPlayerTilePosition(player.position, map.tileSize);
-  const sourceWarp = findWarpAtTile(map, playerTile.x, playerTile.y, 0);
+  const playerElevation = MapGridGetElevationAt(map, playerTile.x, playerTile.y);
+  const sourceWarp = findWarpAtTile(map, playerTile.x, playerTile.y, playerElevation);
   if (!sourceWarp) {
     return { status: 'none' };
   }
@@ -426,7 +435,10 @@ export const resolveTileWarpTransition = (
   loadMapById: (mapId: string) => TileMap | null,
   dynamicWarp?: DynamicWarpDestination | null
 ): WarpTransition => {
-  const sourceWarp = findWarpAtTile(map, tileX, tileY, 0);
+  const elevation = MapGridGetElevationAt(map, tileX, tileY);
+  const sourceWarp = findWarpAtTile(map, tileX, tileY, elevation)
+    ?? map.warps.find((warp) => warp.x === tileX && warp.y === tileY)
+    ?? null;
   if (!sourceWarp) {
     return { status: 'none' };
   }

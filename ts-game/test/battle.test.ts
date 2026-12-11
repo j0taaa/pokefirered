@@ -164,6 +164,25 @@ describe('battle vertical slice', () => {
     expect(battle.battleTrace[0]).toMatchObject({ type: 'init', mode: 'trainer' });
   });
 
+  test('battle setup skips fainted lead party members like SetBattlePartyIds', () => {
+    const charizard = createBattlePokemonFromSpecies('CHARIZARD', 73);
+    charizard.hp = 0;
+    const pidgey = createBattlePokemonFromSpecies('PIDGEY', 12);
+    pidgey.hp = 0;
+    const bulbasaur = createBattlePokemonFromSpecies('BULBASAUR', 5);
+    const lapras = createBattlePokemonFromSpecies('LAPRAS', 28);
+
+    const battle = createBattleState({
+      mode: 'trainer',
+      playerParty: [charizard, pidgey, bulbasaur, lapras],
+      opponentParty: [createBattlePokemonFromSpecies('GYARADOS', 56)]
+    });
+
+    expect(battle.playerMon.species).toBe('BULBASAUR');
+    expect(battle.playerSide.activePartyIndexes).toEqual([2]);
+    expect(battle.battlers[0]).toMatchObject({ side: 'player', partyIndex: 2, active: true, absent: false });
+  });
+
   test('compatibility views derive active mons and moves from battler indexes', () => {
     const battle = createBattleState({
       playerParty: [

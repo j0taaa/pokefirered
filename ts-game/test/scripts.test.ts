@@ -13,6 +13,7 @@ import {
   isScriptFlagSet,
   removeRuntimeCoins,
   prototypeScriptRegistry,
+  resetEliteFourProgressForWhiteout,
   runScriptById,
   setRuntimeCoins,
   setRuntimeMoney,
@@ -2349,6 +2350,27 @@ describe('script runtime helpers', () => {
     expect(getRuntimeMoney(runtime)).toBe(372);
     expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_LEADER_BROCK')).toBe(false);
     expect(isScriptFlagSet(runtime, 'FLAG_BADGE01_GET')).toBe(true);
+  });
+
+  test('whiteout resets Elite Four progress like EventScript_ResetEliteFourEnd', () => {
+    const runtime = createScriptRuntimeState();
+    setScriptFlag(runtime, 'FLAG_DEFEATED_LORELEI');
+    setScriptFlag(runtime, 'FLAG_DEFEATED_BRUNO');
+    setScriptFlag(runtime, 'FLAG_DEFEATED_AGATHA');
+    setScriptFlag(runtime, 'FLAG_DEFEATED_LANCE');
+    setScriptFlag(runtime, 'FLAG_DEFEATED_CHAMP');
+    setScriptFlag(runtime, 'TRAINER_CHAMPION_FIRST_CHARMANDER');
+    runtime.vars.VAR_MAP_SCENE_POKEMON_LEAGUE = 4;
+
+    resetEliteFourProgressForWhiteout(runtime);
+
+    expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_LORELEI')).toBe(false);
+    expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_BRUNO')).toBe(false);
+    expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_AGATHA')).toBe(false);
+    expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_LANCE')).toBe(false);
+    expect(isScriptFlagSet(runtime, 'FLAG_DEFEATED_CHAMP')).toBe(false);
+    expect(isScriptFlagSet(runtime, 'TRAINER_CHAMPION_FIRST_CHARMANDER')).toBe(false);
+    expect(runtime.vars.VAR_MAP_SCENE_POKEMON_LEAGUE).toBe(0);
   });
 
   test('gym trainer scripts queue trainer battles and later branch on defeat flags', () => {

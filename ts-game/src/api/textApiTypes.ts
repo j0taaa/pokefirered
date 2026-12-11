@@ -53,6 +53,8 @@ export interface TextApiOption {
   readonly disabledReason?: string;
   /** Semantic action payload for the selected option. */
   readonly action: TextApiAction;
+  /** Optional structured semantic metadata for clients and agents. */
+  readonly metadata?: TextApiJsonValue;
 }
 
 /** Complete public state view returned by text API state endpoints. */
@@ -125,12 +127,303 @@ export interface TextApiSaveBlob {
   readonly checksum?: string;
 }
 
+/** Link activity exposed through API-side multiplayer pairing. */
+export type TextApiLinkActivity =
+  | 'singleBattle'
+  | 'doubleBattle'
+  | 'multiBattle'
+  | 'trade'
+  | 'unionRoom'
+  | 'mysteryGift'
+  | 'eReader'
+  | 'trainerTower';
+
+/** Link transport exposed through API-side multiplayer pairing. */
+export type TextApiLinkTransport = 'cable' | 'wireless' | 'eReader';
+
+/** Public link session status. */
+export type TextApiLinkStatus =
+  | 'waiting'
+  | 'readyToConfirm'
+  | 'established'
+  | 'canceled'
+  | 'failed'
+  | 'unsupported';
+
+/** Request body for POST /sessions/:id/link. */
+export interface TextApiLinkOpenRequest {
+  readonly roomId: string;
+  readonly activity: TextApiLinkActivity;
+  readonly transport: TextApiLinkTransport;
+  readonly minPlayers?: number;
+  readonly maxPlayers?: number;
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/ready. */
+export interface TextApiLinkReadyRequest {
+  readonly ready: boolean;
+}
+
+/** Public link pairing state returned by text API link endpoints. */
+export interface TextApiLinkView {
+  readonly sessionId: string;
+  readonly status: TextApiLinkStatus;
+  readonly message: string;
+  readonly playerCount: number;
+  readonly readyCount: number;
+  readonly remoteTrainerNames: readonly string[];
+}
+
+/** Mystery Gift payload transferred through a text API link session. */
+export interface TextApiMysteryGiftPayload {
+  readonly kind: 'wonderCard' | 'wonderNews';
+  readonly id: string;
+  readonly title: string;
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/mystery-gift. */
+export interface TextApiMysteryGiftRequest {
+  readonly payload?: TextApiMysteryGiftPayload;
+}
+
+/** Result body for Mystery Gift link transfer requests. */
+export interface TextApiMysteryGiftResult {
+  readonly status: 'unavailable' | 'waiting' | 'received' | 'alreadyHadCard';
+  readonly message: string;
+  readonly receivedPayload: TextApiMysteryGiftPayload | null;
+}
+
+/** e-Reader payload transferred through a text API link session. */
+export interface TextApiEReaderPayload {
+  readonly cardId: string;
+  readonly checksum: number;
+  readonly words: readonly number[];
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/e-reader. */
+export interface TextApiEReaderRequest {
+  readonly mode: 'send' | 'recv' | 'cancel';
+  readonly payload?: TextApiEReaderPayload;
+}
+
+/** Result body for e-Reader link transfer requests. */
+export interface TextApiEReaderResult {
+  readonly status: 'unsupported' | 'sent' | 'received' | 'canceled' | 'checksumError';
+  readonly message: string;
+  readonly payload: TextApiEReaderPayload | null;
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/trade. */
+export interface TextApiLinkTradeRequest {
+  readonly remoteSessionId: string;
+  readonly localPartyIndex: number;
+  readonly remotePartyIndex: number;
+}
+
+/** Result body for semantic link trades. */
+export interface TextApiLinkTradeResult {
+  readonly status: 'completed';
+  readonly message: string;
+  readonly localReceivedSpecies: string;
+  readonly remoteReceivedSpecies: string;
+  readonly localPartyIndex: number;
+  readonly remotePartyIndex: number;
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/battle-result. */
+export interface TextApiLinkBattleResultRequest {
+  readonly outcome: 'win' | 'loss' | 'draw';
+  readonly remoteSessionId?: string;
+}
+
+/** Result body for semantic link battle result records. */
+export interface TextApiLinkBattleResult {
+  readonly status: 'recorded';
+  readonly outcome: 'win' | 'loss' | 'draw';
+  readonly stats: {
+    readonly wins: number;
+    readonly losses: number;
+    readonly draws: number;
+  };
+}
+
+/** Request body for POST /sessions/:id/link/:linkSessionId/union-room. */
+export interface TextApiUnionRoomInteractionRequest {
+  readonly interaction?: 'greet' | 'trainerCard' | 'chat' | 'battleRequest' | 'tradeRequest';
+}
+
+/** Result body for semantic Union Room interactions. */
+export interface TextApiUnionRoomInteractionResult {
+  readonly status: 'recorded';
+  readonly interaction: 'greet' | 'trainerCard' | 'chat' | 'battleRequest' | 'tradeRequest';
+  readonly interactionCount: number;
+}
+
+/** Request body for POST /sessions/:id/casino/slots/play. */
+export interface TextApiSlotPlayRequest {
+  readonly machineIdx?: number;
+  readonly bet: number;
+  readonly reelPositions?: readonly number[];
+}
+
+/** Result body for a semantic Game Corner slot-machine play. */
+export interface TextApiSlotPlayResult {
+  readonly coinsBefore: number;
+  readonly coinsAfter: number;
+  readonly bet: number;
+  readonly payout: number;
+  readonly rewardClass: number;
+  readonly reelPositions: readonly number[];
+  readonly visibleIcons: readonly (readonly number[])[];
+  readonly winLines: readonly number[];
+  readonly message: string;
+}
+
+/** Game Corner prize category. */
+export type TextApiCasinoPrizeKind = 'item' | 'pokemon';
+
+/** Public Game Corner prize descriptor. */
+export interface TextApiCasinoPrize {
+  readonly id: string;
+  readonly kind: TextApiCasinoPrizeKind;
+  readonly name: string;
+  readonly cost: number;
+  readonly itemId?: string;
+  readonly species?: string;
+  readonly level?: number;
+}
+
+/** Successful response for GET /sessions/:id/casino/prizes. */
+export interface TextApiCasinoPrizeListResponse {
+  readonly prizes: readonly TextApiCasinoPrize[];
+}
+
+/** Request body for POST /sessions/:id/casino/prizes/redeem. */
+export interface TextApiCasinoRedeemPrizeRequest {
+  readonly prizeId: string;
+}
+
+/** Result body for Game Corner prize redemption. */
+export interface TextApiCasinoRedeemPrizeResult {
+  readonly success: boolean;
+  readonly prize: TextApiCasinoPrize;
+  readonly coinsBefore: number;
+  readonly coinsAfter: number;
+  readonly message: string;
+}
+
+/** Public Teachy TV lesson descriptor. */
+export interface TextApiTeachyTvLesson {
+  readonly id: string;
+  readonly label: string;
+  readonly scriptIndex: number;
+}
+
+/** Successful response for GET /sessions/:id/teachy-tv. */
+export interface TextApiTeachyTvLessonListResponse {
+  readonly lessons: readonly TextApiTeachyTvLesson[];
+}
+
+/** Successful response for GET /sessions/:id/teachy-tv/:lessonId. */
+export interface TextApiTeachyTvPlayback {
+  readonly lesson: TextApiTeachyTvLesson;
+  readonly segments: readonly string[];
+  readonly text: string;
+}
+
+/** Request body for POST /sessions/:id/minigames/pokemon-jump/play. */
+export interface TextApiPokemonJumpPlayRequest {
+  readonly score: number;
+  readonly jumpsInRow?: number;
+  readonly excellentsInRow?: number;
+  readonly randomValue?: number;
+}
+
+/** Result body for semantic Pokémon Jump play. */
+export interface TextApiPokemonJumpPlayResult {
+  readonly score: number;
+  readonly jumpsInRow: number;
+  readonly excellentsInRow: number;
+  readonly recordUpdated: boolean;
+  readonly prize: {
+    readonly awarded: boolean;
+    readonly itemId: string | null;
+    readonly quantity: number;
+  };
+}
+
+/** Request body for POST /sessions/:id/minigames/dodrio-berry-picking/play. */
+export interface TextApiDodrioBerryPickingPlayRequest {
+  readonly blueBerries?: number;
+  readonly greenBerries?: number;
+  readonly goldBerries?: number;
+  readonly players?: number;
+}
+
+/** Result body for semantic Dodrio Berry Picking play. */
+export interface TextApiDodrioBerryPickingPlayResult {
+  readonly score: number;
+  readonly berriesPicked: number;
+  readonly recordUpdated: boolean;
+  readonly prize: {
+    readonly awarded: boolean;
+    readonly rawItemId: number | null;
+    readonly itemId: string | null;
+    readonly quantity: number;
+  };
+}
+
+/** Request body for POST /sessions/:id/minigames/berry-crush/play. */
+export interface TextApiBerryCrushPlayRequest {
+  /** Berry item to consume from the session Berry Pouch, such as ITEM_CHERI_BERRY. */
+  readonly berryItemId?: string;
+  /** Zero-based Berry Crush berry index for synthetic/link-style runs. */
+  readonly berryId?: number;
+  readonly players?: number;
+  readonly timeFrames?: number;
+  readonly totalAPresses?: number;
+  readonly powder?: number;
+  readonly bigSparkles?: number;
+  readonly bigSparkleChecks?: number;
+  readonly playerPresses?: readonly number[];
+  readonly playerPressFrames?: readonly number[];
+  readonly randomPageId?: number;
+}
+
+/** Result body for semantic Berry Crush play. */
+export interface TextApiBerryCrushPlayResult {
+  readonly berryItemId: string | null;
+  readonly berryId: number;
+  readonly berryConsumed: boolean;
+  readonly players: number;
+  readonly timeFrames: number;
+  readonly powderBefore: number;
+  readonly powderAwarded: number;
+  readonly powderAfter: number;
+  readonly noRoomForPowder: boolean;
+  readonly newRecord: boolean;
+  readonly silkiness: number;
+  readonly totalAPresses: number;
+  readonly targetPressesPerSecond: number;
+  readonly randomPageId: number;
+  readonly rankings: {
+    readonly presses: readonly number[];
+    readonly bonus: readonly number[];
+  };
+}
+
 /** Successful response for POST /sessions. */
 export interface TextApiCreateSessionResponse {
   /** Newly created session identifier. */
   readonly sessionId: string;
   /** Initial public state snapshot for the session. */
   readonly snapshot: TextApiSnapshot;
+}
+
+/** Successful response for GET /sessions. */
+export interface TextApiListSessionsResponse {
+  /** Active text API sessions available for monitoring. */
+  readonly sessions: readonly TextApiSession[];
 }
 
 /** Successful health response. */
@@ -160,6 +453,12 @@ export const TEXT_API_ENDPOINT_CONTRACT = {
       successStatus: 201,
       errorStatuses: []
     },
+    listSessions: {
+      method: 'GET',
+      path: '/sessions',
+      successStatus: 200,
+      errorStatuses: []
+    },
     getState: {
       method: 'GET',
       path: '/sessions/:id/state?debug=true',
@@ -181,6 +480,108 @@ export const TEXT_API_ENDPOINT_CONTRACT = {
     loadSave: {
       method: 'POST',
       path: '/sessions/:id/load',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    openLink: {
+      method: 'POST',
+      path: '/sessions/:id/link',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    getLink: {
+      method: 'GET',
+      path: '/sessions/:id/link/:linkSessionId',
+      successStatus: 200,
+      errorStatuses: [404]
+    },
+    setLinkReady: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/ready',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    cancelLink: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/cancel',
+      successStatus: 200,
+      errorStatuses: [404]
+    },
+    mysteryGiftLink: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/mystery-gift',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    eReaderLink: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/e-reader',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    tradeLink: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/trade',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    recordLinkBattleResult: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/battle-result',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    recordUnionRoomInteraction: {
+      method: 'POST',
+      path: '/sessions/:id/link/:linkSessionId/union-room',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    playSlots: {
+      method: 'POST',
+      path: '/sessions/:id/casino/slots/play',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    listCasinoPrizes: {
+      method: 'GET',
+      path: '/sessions/:id/casino/prizes',
+      successStatus: 200,
+      errorStatuses: [404]
+    },
+    redeemCasinoPrize: {
+      method: 'POST',
+      path: '/sessions/:id/casino/prizes/redeem',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    listTeachyTvLessons: {
+      method: 'GET',
+      path: '/sessions/:id/teachy-tv',
+      successStatus: 200,
+      errorStatuses: [404]
+    },
+    playTeachyTvLesson: {
+      method: 'GET',
+      path: '/sessions/:id/teachy-tv/:lessonId',
+      successStatus: 200,
+      errorStatuses: [404]
+    },
+    playPokemonJump: {
+      method: 'POST',
+      path: '/sessions/:id/minigames/pokemon-jump/play',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    playDodrioBerryPicking: {
+      method: 'POST',
+      path: '/sessions/:id/minigames/dodrio-berry-picking/play',
+      successStatus: 200,
+      errorStatuses: [400, 404]
+    },
+    playBerryCrush: {
+      method: 'POST',
+      path: '/sessions/:id/minigames/berry-crush/play',
       successStatus: 200,
       errorStatuses: [400, 404]
     },

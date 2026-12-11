@@ -800,6 +800,7 @@ describe('interaction stepping', () => {
       );
     }
     expect(allowedPlayer.avatarMode).toBe('surfing');
+    expect(allowedPlayer.currentTile).toMatchObject({ x: 4, y: 3 });
 
     const sameElevationRuntime = createScriptRuntimeState();
     sameElevationRuntime.party[0].moves = ['SURF'];

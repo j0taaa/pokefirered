@@ -212,7 +212,7 @@ export interface BattleEncounterState {
 }
 
 export type BattleCommand = 'fight' | 'bag' | 'pokemon' | 'run' | 'safariBall' | 'safariBait' | 'safariRock';
-export type BattlePhase = 'intro' | 'command' | 'moveSelect' | 'shiftPrompt' | 'partySelect' | 'bagSelect' | 'script' | 'resolved';
+export type BattlePhase = 'intro' | 'command' | 'moveSelect' | 'shiftPrompt' | 'partySelect' | 'bagSelect' | 'itemTargetSelect' | 'script' | 'resolved';
 export type BattleWeather = 'none' | 'rain' | 'sun' | 'sandstorm' | 'hail';
 export type BattleTypeFlag = 'ghost' | 'trainer' | 'oldManTutorial' | 'pokedude' | 'safari';
 export type BattleMode = 'wild' | 'trainer' | 'safari' | 'ghost' | 'oldManTutorial' | 'pokedude';
@@ -358,6 +358,7 @@ export interface BattleState {
   commands: BattleCommand[];
   selectedPartyIndex: number;
   selectedBagIndex: number;
+  pendingBattleItemId: string | null;
   lastBattleItemId: string | null;
   turnSummary: string;
   damagePreview: {
@@ -722,6 +723,23 @@ const clampPartyIndex = (party: BattlePokemonSnapshot[], index: number | undefin
   return Math.max(0, Math.min(index ?? 0, party.length - 1));
 };
 
+const isUsableBattlePartyPokemon = (pokemon: BattlePokemonSnapshot | undefined): boolean =>
+  !!pokemon
+  && pokemon.hp !== 0
+  && pokemon.species !== 'SPECIES_NONE'
+  && pokemon.species !== 'EGG'
+  && pokemon.species !== 'SPECIES_EGG';
+
+const firstUsablePartyIndex = (
+  party: BattlePokemonSnapshot[],
+  excludedIndexes: readonly number[] = []
+): number | null => {
+  const excluded = new Set(excludedIndexes);
+  const index = party.findIndex((pokemon, candidateIndex) =>
+    !excluded.has(candidateIndex) && isUsableBattlePartyPokemon(pokemon));
+  return index >= 0 ? index : null;
+};
+
 const getBattlerSide = (battlerId: BattleBattlerId): BattleSideId =>
   battlerId === 0 || battlerId === 2 ? 'player' : 'opponent';
 
@@ -734,9 +752,15 @@ const getDefaultActivePartyIndexes = (
     return [];
   }
 
-  const activeIndexes = [clampPartyIndex(party, primaryIndex)];
+  const clampedPrimaryIndex = clampPartyIndex(party, primaryIndex);
+  const activeIndexes = [
+    isUsableBattlePartyPokemon(party[clampedPrimaryIndex])
+      ? clampedPrimaryIndex
+      : firstUsablePartyIndex(party) ?? clampedPrimaryIndex
+  ];
   if (format === 'doubles' && party.length > 1) {
-    const secondaryIndex = party.findIndex((_, index) => index !== activeIndexes[0]);
+    const secondaryIndex = firstUsablePartyIndex(party, activeIndexes)
+      ?? party.findIndex((_, index) => index !== activeIndexes[0]);
     if (secondaryIndex >= 0) {
       activeIndexes.push(secondaryIndex);
     }
@@ -753,6 +777,7 @@ const normalizeActivePartyIndexes = (
   const limit = format === 'doubles' ? 2 : 1;
   const normalized = indexes
     .map((index) => clampPartyIndex(party, index))
+    .filter((index) => isUsableBattlePartyPokemon(party[index]))
     .filter((index, position, array) => array.indexOf(index) === position)
     .slice(0, limit);
 
@@ -1360,12 +1385,25 @@ export const createBattlePokemonFromSpeciesWithMoves = (
 export const createBattlePokemonFromFieldPokemon = (pokemon: FieldPokemon): BattlePokemonSnapshot => {
   const species = normalizeSpecies(pokemon.species);
   const personality = Math.trunc(pokemon.personality ?? pokemon.otId ?? hashBattleString(`${species}:${pokemon.level}`)) >>> 0;
+  const ivs = createBattleIvs();
+  const evs = pokemon.evs ? { ...pokemon.evs } : createBattleEvs();
+  const speciesInfo = getDecompSpeciesInfo(species);
   const explicitMoves = pokemon.moves
     ?.map((moveId) => createBattleMoveFromId(moveId.replace(/^MOVE_/u, '')))
     .filter((move): move is BattleMove => move !== null);
   const moves = explicitMoves && explicitMoves.length > 0
     ? explicitMoves
     : getKnownMovesForSpecies(pokemon.species, pokemon.level);
+  if (explicitMoves && explicitMoves.length > 0 && moves.length < 4) {
+    for (const learnedMove of getKnownMovesForSpecies(pokemon.species, pokemon.level)) {
+      if (moves.length >= 4) {
+        break;
+      }
+      if (!moves.some((move) => move.id === learnedMove.id)) {
+        moves.push(learnedMove);
+      }
+    }
+  }
   pokemon.movePpRemaining?.forEach((ppRemaining, index) => {
     const move = moves[index];
     if (move) {
@@ -1393,12 +1431,45 @@ export const createBattlePokemonFromFieldPokemon = (pokemon: FieldPokemon): Batt
     heldItemId: null,
     recycledItemId: null,
     knockedOff: false,
-    abilityId: getDecompSpeciesInfo(pokemon.species)?.abilities[0] ?? null,
-    ivs: createBattleIvs(),
-    evs: pokemon.evs ? { ...pokemon.evs } : createBattleEvs(),
+    abilityId: speciesInfo?.abilities[0] ?? null,
+    ivs,
+    evs,
     moves,
     statStages: createStatStages(),
     volatile: createVolatileState()
+  };
+};
+
+export const evolveFieldPokemonForBattle = (pokemon: FieldPokemon): FieldPokemon => {
+  let species = normalizeSpecies(pokemon.species);
+  let evolutionTarget = getLevelEvolutionCandidate({ ...pokemon, species });
+  while (evolutionTarget) {
+    species = evolutionTarget;
+    evolutionTarget = getLevelEvolutionCandidate({ ...pokemon, species });
+  }
+  if (species === normalizeSpecies(pokemon.species)) {
+    return pokemon;
+  }
+
+  const ivs = createBattleIvs();
+  const evs = pokemon.evs ? { ...pokemon.evs } : createBattleEvs();
+  const speciesInfo = getDecompSpeciesInfo(species);
+  if (!speciesInfo) {
+    return { ...pokemon, species };
+  }
+
+  const maxHp = calculateStat(speciesInfo.baseHp, pokemon.level, true, ivs.hp, evs.hp);
+  return {
+    ...pokemon,
+    species,
+    maxHp,
+    hp: Math.min(maxHp, pokemon.hp + Math.max(0, maxHp - pokemon.maxHp)),
+    attack: calculateStat(speciesInfo.baseAttack, pokemon.level, false, ivs.attack, evs.attack),
+    defense: calculateStat(speciesInfo.baseDefense, pokemon.level, false, ivs.defense, evs.defense),
+    speed: calculateStat(speciesInfo.baseSpeed, pokemon.level, false, ivs.speed, evs.speed),
+    spAttack: calculateStat(speciesInfo.baseSpAttack, pokemon.level, false, ivs.spAttack, evs.spAttack),
+    spDefense: calculateStat(speciesInfo.baseSpDefense, pokemon.level, false, ivs.spDefense, evs.spDefense),
+    types: [...speciesInfo.types]
   };
 };
 
@@ -6026,7 +6097,7 @@ const enqueueTurnMessages = (battle: BattleState, messages: string[]): void => {
 };
 
 const hasPendingOpponentSendOut = (battle: BattleState): boolean =>
-  battle.pendingOpponentPartyIndex !== null && battle.wildMon.hp === 0;
+  battle.pendingOpponentPartyIndex !== null;
 
 const executeDoublesMove = (
   battle: BattleState,
@@ -6239,7 +6310,7 @@ const resolvePlayerSwitchTurn = (
 
   // Mirrors battle_main.c::SetActionsAndBattlersTurnOrder: switch actions are
   // ordered before moves, but the opposing battler's move still resolves.
-  if (voluntary && battle.wildMon.hp > 0) {
+  if (voluntary && !hasPendingOpponentSendOut(battle) && battle.wildMon.hp > 0) {
     appendDecompSwitchActionTrace(battle);
     resolveEnemyOnlyTurn(battle, encounterState, messages);
     return;
@@ -6446,6 +6517,7 @@ const createBattleStateFromConfig = (config: BattleStartConfig = {}): BattleStat
     commands: [...NORMAL_BATTLE_COMMANDS],
     selectedPartyIndex: 0,
     selectedBagIndex: 0,
+    pendingBattleItemId: null,
     lastBattleItemId: null,
     turnSummary: '',
     damagePreview: null,
@@ -6611,6 +6683,27 @@ export const startTrainerBattle = (battle: BattleState, config: BattleStartConfi
   return battle;
 };
 
+export const startScriptedWildBattle = (battle: BattleState, config: BattleStartConfig = {}): BattleState => {
+  startConfiguredBattle(battle, {
+    ...config,
+    mode: 'wild'
+  });
+  battle.wildMon.hp = battle.wildMon.maxHp;
+  battle.wildMon.status = 'none';
+  resetBattlePokemonTransientState(battle.wildMon);
+  for (const partyMember of battle.party) {
+    resetBattlePokemonTransientState(partyMember);
+  }
+  refreshActiveMovePointers(battle);
+  queueMessages(
+    battle,
+    [`Wild ${battle.wildMon.species} appeared!`, `Go! ${battle.playerMon.species}!`],
+    'command',
+    getPromptSummary(battle)
+  );
+  return battle;
+};
+
 export const tryStartWildBattle = (
   battle: BattleState,
   encounter: BattleEncounterState,
@@ -6711,6 +6804,101 @@ const consumeBattleBall = (battle: BattleState, itemId: BattleBallItemId, bag?: 
   }
   setFallbackBattleBallQuantity(battle, itemId, quantity - 1);
   return true;
+};
+
+type BattleHpMedicineItemId =
+  | 'ITEM_POTION'
+  | 'ITEM_SUPER_POTION'
+  | 'ITEM_HYPER_POTION'
+  | 'ITEM_MAX_POTION'
+  | 'ITEM_FULL_RESTORE';
+
+const getBattleHpMedicineHealAmount = (pokemon: BattlePokemonSnapshot, itemId: BattleHpMedicineItemId): number => {
+  switch (itemId) {
+    case 'ITEM_POTION':
+      return 20;
+    case 'ITEM_SUPER_POTION':
+      return 50;
+    case 'ITEM_HYPER_POTION':
+      return 200;
+    case 'ITEM_MAX_POTION':
+    case 'ITEM_FULL_RESTORE':
+      return pokemon.maxHp;
+  }
+};
+
+const isBattleHpMedicineItemId = (itemId: string): itemId is BattleHpMedicineItemId =>
+  itemId === 'ITEM_POTION'
+  || itemId === 'ITEM_SUPER_POTION'
+  || itemId === 'ITEM_HYPER_POTION'
+  || itemId === 'ITEM_MAX_POTION'
+  || itemId === 'ITEM_FULL_RESTORE';
+
+const useBattleHpMedicine = (
+  battle: BattleState,
+  encounterState: BattleEncounterState,
+  itemId: BattleHpMedicineItemId,
+  bag?: BagState
+): void => {
+  if (bag && !removeBagItem(bag, itemId, 1)) {
+    battle.phase = 'command';
+    battle.turnSummary = getPromptSummary(battle);
+    return;
+  }
+
+  battle.playerMon.hp = Math.min(
+    battle.playerMon.maxHp,
+    battle.playerMon.hp + getBattleHpMedicineHealAmount(battle.playerMon, itemId)
+  );
+  if (itemId === 'ITEM_FULL_RESTORE') {
+    battle.playerMon.status = 'none';
+    battle.playerMon.statusTurns = 0;
+  }
+  battle.lastBattleItemId = itemId;
+  battle.currentScriptLabel = itemId === 'ITEM_FULL_RESTORE'
+    ? 'BattleScript_ItemUseFullRestore'
+    : 'BattleScript_ItemUseHpRestore';
+  resolveEnemyOnlyTurn(battle, encounterState, [`${battle.playerMon.species} used ${getItemDefinition(itemId).name}!`]);
+};
+
+const reviveHpAmount = (pokemon: BattlePokemonSnapshot, itemId: 'ITEM_REVIVE' | 'ITEM_MAX_REVIVE'): number => {
+  if (itemId === 'ITEM_MAX_REVIVE') {
+    return pokemon.maxHp;
+  }
+  return Math.max(1, Math.floor(pokemon.maxHp / 2));
+};
+
+const useBattleRevive = (
+  battle: BattleState,
+  encounterState: BattleEncounterState,
+  targetIndex: number,
+  itemId: 'ITEM_REVIVE' | 'ITEM_MAX_REVIVE',
+  bag?: BagState
+): void => {
+  const target = battle.party[targetIndex];
+  if (!target || target.hp > 0) {
+    battle.phase = 'itemTargetSelect';
+    battle.turnSummary = "It won't have any effect.";
+    return;
+  }
+
+  if (bag && !removeBagItem(bag, itemId, 1)) {
+    battle.pendingBattleItemId = null;
+    battle.phase = 'command';
+    battle.turnSummary = getPromptSummary(battle);
+    return;
+  }
+
+  target.hp = reviveHpAmount(target, itemId);
+  if (target === battle.playerMon) {
+    battle.playerMon.hp = target.hp;
+  }
+  battle.pendingBattleItemId = null;
+  battle.lastBattleItemId = itemId;
+  battle.currentScriptLabel = itemId === 'ITEM_REVIVE'
+    ? 'BattleScript_ItemUseRevive'
+    : 'BattleScript_ItemUseMaxRevive';
+  resolveEnemyOnlyTurn(battle, encounterState, [`${target.species} used ${getItemDefinition(itemId).name}!`]);
 };
 
 const getBattleBallLabel = (itemId: BattleBallItemId): string =>
@@ -7294,6 +7482,19 @@ export const stepBattle = (
       return;
     }
 
+    if (isBattleHpMedicineItemId(selectedChoice.itemId)) {
+      useBattleHpMedicine(battle, encounterState, selectedChoice.itemId, bag);
+      return;
+    }
+
+    if (selectedChoice.itemId === 'ITEM_REVIVE' || selectedChoice.itemId === 'ITEM_MAX_REVIVE') {
+      battle.pendingBattleItemId = selectedChoice.itemId;
+      battle.selectedPartyIndex = 0;
+      battle.phase = 'itemTargetSelect';
+      battle.turnSummary = 'Use on which Pokémon?';
+      return;
+    }
+
     if (!isBattleBallItemId(selectedChoice.itemId)) {
       battle.lastBattleItemId = selectedChoice.itemId;
       battle.currentScriptLabel = 'BattleScript_ItemUseHandoff';
@@ -7370,6 +7571,35 @@ export const stepBattle = (
         [`${capture.ballLabel} thrown!`, getBallEscapeMessage(capture.shakes)]
       );
     }
+    return;
+  }
+
+  if (battle.phase === 'itemTargetSelect') {
+    if (input.upPressed || input.leftPressed) {
+      battle.selectedPartyIndex = stepCyclicSelection(battle.selectedPartyIndex, battle.party.length, -1);
+    } else if (input.downPressed || input.rightPressed) {
+      battle.selectedPartyIndex = stepCyclicSelection(battle.selectedPartyIndex, battle.party.length, 1);
+    }
+
+    if (input.cancelPressed) {
+      battle.pendingBattleItemId = null;
+      battle.phase = 'bagSelect';
+      battle.turnSummary = 'Choose an item.';
+      return;
+    }
+
+    if (!input.interactPressed) {
+      return;
+    }
+
+    if (battle.pendingBattleItemId === 'ITEM_REVIVE' || battle.pendingBattleItemId === 'ITEM_MAX_REVIVE') {
+      useBattleRevive(battle, encounterState, battle.selectedPartyIndex, battle.pendingBattleItemId, bag);
+      return;
+    }
+
+    battle.pendingBattleItemId = null;
+    battle.phase = 'command';
+    battle.turnSummary = getPromptSummary(battle);
     return;
   }
 

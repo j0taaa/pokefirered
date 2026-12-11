@@ -23,6 +23,7 @@ import {
   MetatileBehavior_IsWarpDoor,
   MetatileBehavior_IsWarpPad,
   resolveArrowWarpTransition,
+  resolveCurrentTileWarpTransition,
   resolveFacingDoorWarpTransition,
   resolveWarpTransition
 } from '../src/game/warps';
@@ -730,6 +731,26 @@ describe('warp runtime', () => {
     );
 
     expect(outdoorPlayer.position.y).toBeGreaterThan(result.playerPosition.y);
+  });
+
+  test('falls back to the destination warp tile when multi-tile exit offset is blocked', () => {
+    const map = loadMapById('MAP_ROUTE2_EAST_BUILDING');
+    const route2 = loadMapById('MAP_ROUTE2');
+    expect(map).toBeTruthy();
+    expect(route2).toBeTruthy();
+    if (!map || !route2) return;
+
+    const player = createPlayer();
+    player.position = vec2(6 * map.tileSize, 10 * map.tileSize);
+    player.facing = 'down';
+
+    expect(resolveCurrentTileWarpTransition(map, player, loadMapById)).toEqual({
+      status: 'resolved',
+      sourceWarp: { x: 6, y: 10, elevation: 0, destMap: 'MAP_ROUTE2', destWarpId: 5 },
+      destinationMap: route2,
+      destinationWarp: { x: 18, y: 46, elevation: 3, destMap: 'MAP_ROUTE2_EAST_BUILDING', destWarpId: 1 },
+      playerPosition: { x: 18 * 16, y: 46 * 16 }
+    });
   });
 
   test('resolves the Pallet Town front door warp into the loaded Players House 1F', () => {

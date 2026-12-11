@@ -118,6 +118,104 @@ const emptyMon = (): Pokemon => ({ ...emptyBoxMon(), hp: 0, maxHp: 0, attack: 0,
 const asMon = (value?: Partial<Pokemon> | Partial<BoxMon>): Pokemon => Object.assign(emptyMon(), value ?? {});
 const baseStat = (species: number, stat: number): number => 35 + ((species * (stat + 3)) % 75);
 const maxPpForMove = (move: number): number => move ? 5 + (move % 36) : 0;
+const lowValueReplacementMoves = new Set([
+  28, // SAND_ATTACK
+  39, // TAIL_WHIP
+  43, // LEER
+  45, // GROWL
+  50, // DISABLE
+  73, // LEECH_SEED
+  77, // POISON_POWDER
+  78, // STUN_SPORE
+  79, // SLEEP_POWDER
+  81, // STRING_SHOT
+  97, // AGILITY
+  100, // TELEPORT
+  106, // HARDEN
+  107, // MINIMIZE
+  108, // SMOKESCREEN
+  109, // CONFUSE_RAY
+  110, // WITHDRAW
+  111, // DEFENSE_CURL
+  112, // BARRIER
+  113, // LIGHT_SCREEN
+  115, // REFLECT
+  116, // FOCUS_ENERGY
+  117, // BIDE
+  118, // METRONOME
+  133, // AMNESIA
+  134, // KINESIS
+  156, // REST
+  159, // SHARPEN
+  160, // CONVERSION
+  164, // SUBSTITUTE
+  169, // SPIDER_WEB
+  176, // CONVERSION_2
+  178, // COTTON_SPORE
+  182, // PROTECT
+  184, // SCARY_FACE
+  186, // SWEET_KISS
+  187, // BELLY_DRUM
+  191, // SPIKES
+  193, // FORESIGHT
+  194, // DESTINY_BOND
+  195, // PERISH_SONG
+  197, // DETECT
+  199, // LOCK_ON
+  203, // ENDURE
+  207, // SWAGGER
+  212, // MEAN_LOOK
+  213, // ATTRACT
+  214, // SLEEP_TALK
+  219, // SAFEGUARD
+  220, // PAIN_SPLIT
+  226, // BATON_PASS
+  227, // ENCORE
+  230, // SWEET_SCENT
+  234, // MORNING_SUN
+  235, // SYNTHESIS
+  236, // MOONLIGHT
+  240, // RAIN_DANCE
+  241, // SUNNY_DAY
+  244, // PSYCH_UP
+  254, // STOCKPILE
+  256, // SWALLOW
+  260, // FLATTER
+  262, // MEMENTO
+  266, // FOLLOW_ME
+  267, // NATURE_POWER
+  268, // CHARGE
+  269, // TAUNT
+  270, // HELPING_HAND
+  271, // TRICK
+  272, // ROLE_PLAY
+  273, // WISH
+  274, // ASSIST
+  275, // INGRAIN
+  277, // MAGIC_COAT
+  281, // YAWN
+  285, // SKILL_SWAP
+  286, // IMPRISON
+  287, // REFRESH
+  288, // GRUDGE
+  293, // CAMOUFLAGE
+  294, // TAIL_GLOW
+  297, // FEATHER_DANCE
+  298, // TEETER_DANCE
+  300, // MUD_SPORT
+  312, // AROMATHERAPY
+  313, // FAKE_TEARS
+  316, // ODOR_SLEUTH
+  319, // METAL_SOUND
+  320, // GRASS_WHISTLE
+  321, // TICKLE
+  322, // COSMIC_POWER
+  334, // IRON_DEFENSE
+  335, // BLOCK
+  336, // HOWL
+  339, // BULK_UP
+  346 // WATER_SPORT
+]);
 const monListCount = (mons: Pokemon[]): number => mons.filter(m => m.species !== SPECIES_NONE).length;
 const natureInc = [1,2,3,4,0,2,3,4,0,1,3,4,0,1,2,4,0,1,2,3,0,1,2,3,4];
 const natureDec = [1,1,1,1,1,2,2,2,2,2,3,3,3,3,3,4,4,4,4,4,0,0,0,0,0];
@@ -192,8 +290,22 @@ export function SetBattleMonMoveSlot(mon: BattleMon, move: number, slot: number)
 export function GiveMonInitialMoveset(mon: Pokemon): void { mon.moves = [mon.species + 1, mon.species + 2, 0, 0]; mon.pp = mon.moves.map(maxPpForMove); }
 export function GiveBoxMonInitialMoveset(boxMon: BoxMon): void { boxMon.moves = [boxMon.species + 1, boxMon.species + 2, 0, 0]; boxMon.pp = boxMon.moves.map(maxPpForMove); }
 export function MonTryLearningNewMove(mon: Pokemon, firstMove: boolean = false): number { const move = mon.species + mon.level + (firstMove ? 0 : 1); return GiveMoveToMon(mon, move); }
-export function DeleteFirstMoveAndGiveMoveToMon(mon: Pokemon, move: number): void { mon.moves.shift(); mon.pp.shift(); mon.ppBonuses.shift(); mon.moves.push(move); mon.pp.push(maxPpForMove(move)); mon.ppBonuses.push(0); }
-export function DeleteFirstMoveAndGiveMoveToBoxMon(boxMon: BoxMon, move: number): void { boxMon.moves.shift(); boxMon.pp.shift(); boxMon.ppBonuses.shift(); boxMon.moves.push(move); boxMon.pp.push(maxPpForMove(move)); boxMon.ppBonuses.push(0); }
+const chooseAutomaticMoveReplacementSlot = (moves: number[]): number => {
+  const filledSlots = moves.map((move, slot) => ({ move, slot })).filter(({ move }) => move !== MOVE_NONE);
+  const lowValueSlot = filledSlots.find(({ move }) => lowValueReplacementMoves.has(move));
+  return lowValueSlot?.slot ?? filledSlots[0]?.slot ?? 0;
+};
+export function DeleteFirstMoveAndGiveMoveToMon(mon: Pokemon, move: number): void {
+  const slot = chooseAutomaticMoveReplacementSlot(mon.moves);
+  SetMonMoveSlot(mon, move, slot);
+  mon.ppBonuses[slot] = 0;
+}
+export function DeleteFirstMoveAndGiveMoveToBoxMon(boxMon: BoxMon, move: number): void {
+  const slot = chooseAutomaticMoveReplacementSlot(boxMon.moves);
+  boxMon.moves[slot] = move;
+  boxMon.pp[slot] = maxPpForMove(move);
+  boxMon.ppBonuses[slot] = 0;
+}
 export function CalculateBaseDamage(attacker: Pokemon | BattleMon, defender: Pokemon | BattleMon, movePower: number, type = 0, attack: number = (attacker as Pokemon).attack ?? 50, defense: number = (defender as Pokemon).defense ?? 50): number { return Math.max(1, Math.trunc((((2 * attacker.level / 5 + 2) * movePower * attack / Math.max(1, defense)) / 50 + 2) * (type ? 1.5 : 1))); }
 export function CountAliveMonsInBattle(r = req()): number { return r.battleMons.filter(m => m.species && m.hp > 0).length; }
 export function GetDefaultMoveTarget(attacker: number, _move: number, r = req()): number { return (attacker ^ 1) % Math.max(2, r.battleMons.length); }

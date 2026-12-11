@@ -84,6 +84,17 @@ export interface PendingTrainerBattle {
   } | null;
 }
 
+export interface PendingScriptedWildBattle {
+  opponentParty: BattlePokemonSnapshot[];
+  started: boolean;
+  resolved: boolean;
+  result: 'won' | 'lost' | 'escaped' | 'caught' | null;
+  continueScriptSession: {
+    speakerId: string;
+    session: FieldScriptSessionState;
+  } | null;
+}
+
 export interface PcStorageState {
   currentBox: number;
   boxNames: string[];
@@ -97,6 +108,7 @@ export interface ScriptRuntimeState {
   consumedTriggerIds: Set<string>;
   saveCounter: number;
   lastScriptId: string | null;
+  gameStats: Record<string, number>;
   startMenu: {
     mode: 'normal' | 'safari' | 'link' | 'unionRoom';
     playerName: string;
@@ -121,6 +133,7 @@ export interface ScriptRuntimeState {
   bag: BagState;
   pcStorage: PcStorageState;
   pendingTrainerBattle: PendingTrainerBattle | null;
+  pendingScriptedWildBattle: PendingScriptedWildBattle | null;
   pcScreenEffect: PcScreenEffectState;
   eventObjectLock: EventObjectLockState;
   fieldPaletteFade: FieldPaletteFadeState;
@@ -147,6 +160,12 @@ export interface ScriptRuntimeState {
     }>;
   };
   dynamicWarp: {
+    mapId: string;
+    warpId: number;
+    x: number;
+    y: number;
+  } | null;
+  escapeWarp: {
     mapId: string;
     warpId: number;
     x: number;
@@ -190,6 +209,75 @@ export interface ScriptContext {
 
 export type ScriptHandler = (context: ScriptContext) => void;
 
+const TEMP_FIELD_EVENT_VAR_IDS = [
+  'VAR_TEMP_0',
+  'VAR_TEMP_1',
+  'VAR_TEMP_2',
+  'VAR_TEMP_3',
+  'VAR_TEMP_4',
+  'VAR_TEMP_5',
+  'VAR_TEMP_6',
+  'VAR_TEMP_7',
+  'VAR_TEMP_8',
+  'VAR_TEMP_9',
+  'VAR_TEMP_A',
+  'VAR_TEMP_B',
+  'VAR_TEMP_C',
+  'VAR_TEMP_D',
+  'VAR_TEMP_E',
+  'VAR_TEMP_F'
+] as const;
+
+const TEMP_FIELD_EVENT_FLAG_IDS = [
+  'FLAG_TEMP_1',
+  'FLAG_TEMP_2',
+  'FLAG_TEMP_3',
+  'FLAG_TEMP_4',
+  'FLAG_TEMP_5',
+  'FLAG_TEMP_6',
+  'FLAG_TEMP_7',
+  'FLAG_TEMP_8',
+  'FLAG_TEMP_9',
+  'FLAG_TEMP_A',
+  'FLAG_TEMP_B',
+  'FLAG_TEMP_C',
+  'FLAG_TEMP_D',
+  'FLAG_TEMP_E',
+  'FLAG_TEMP_F',
+  'FLAG_TEMP_10',
+  'FLAG_TEMP_11',
+  'FLAG_TEMP_12',
+  'FLAG_TEMP_13',
+  'FLAG_TEMP_14',
+  'FLAG_TEMP_15',
+  'FLAG_TEMP_16',
+  'FLAG_TEMP_17',
+  'FLAG_TEMP_18',
+  'FLAG_TEMP_19',
+  'FLAG_TEMP_1A',
+  'FLAG_TEMP_1B',
+  'FLAG_TEMP_1C',
+  'FLAG_TEMP_1D',
+  'FLAG_TEMP_1E',
+  'FLAG_TEMP_1F'
+] as const;
+
+export const clearTempFieldEventDataForScriptRuntime = (
+  runtime: Pick<ScriptRuntimeState, 'vars' | 'flags'>
+): void => {
+  for (const varId of TEMP_FIELD_EVENT_VAR_IDS) {
+    delete runtime.vars[varId];
+  }
+  for (const flagId of TEMP_FIELD_EVENT_FLAG_IDS) {
+    runtime.flags.delete(flagId);
+  }
+  runtime.flags.delete('FLAG_SYS_WHITE_FLUTE_ACTIVE');
+  runtime.flags.delete('FLAG_SYS_BLACK_FLUTE_ACTIVE');
+  runtime.flags.delete('FLAG_SYS_USE_STRENGTH');
+  runtime.flags.delete('FLAG_SYS_SPECIAL_WILD_BATTLE');
+  runtime.flags.delete('FLAG_SYS_INFORMED_OF_LOCAL_WIRELESS_PLAYER');
+};
+
 const runDecompObjectScript = (
   scriptId: string,
   fallbackSpeakerId: string,
@@ -226,6 +314,9 @@ export const createScriptRuntimeState = (): ScriptRuntimeState => {
     consumedTriggerIds: new Set<string>(),
     saveCounter: 0,
     lastScriptId: null,
+    gameStats: {
+      GAME_STAT_ENTERED_HOF: 0
+    },
     startMenu: {
       mode: 'normal',
       playerName: 'PLAYER',
@@ -250,6 +341,7 @@ export const createScriptRuntimeState = (): ScriptRuntimeState => {
     bag: createBagState(),
     pcStorage: createDefaultPcStorageState(),
     pendingTrainerBattle: null,
+    pendingScriptedWildBattle: null,
     pcScreenEffect: createPcScreenEffectState(),
     eventObjectLock: createEventObjectLockState(),
     fieldPaletteFade: createFieldPaletteFadeState(),
@@ -272,6 +364,7 @@ export const createScriptRuntimeState = (): ScriptRuntimeState => {
       updates: []
     },
     dynamicWarp: null,
+    escapeWarp: null,
     pendingScriptWarp: null,
     fieldCamera: null,
     fieldEffects: {
@@ -318,6 +411,27 @@ export const setScriptFlag = (runtime: ScriptRuntimeState, flag: string): void =
 
 export const clearScriptFlag = (runtime: ScriptRuntimeState, flag: string): void => {
   runtime.flags.delete(flag);
+};
+
+const ELITE_FOUR_RESET_FLAGS = [
+  'FLAG_DEFEATED_LORELEI',
+  'FLAG_DEFEATED_BRUNO',
+  'FLAG_DEFEATED_AGATHA',
+  'FLAG_DEFEATED_LANCE',
+  'FLAG_DEFEATED_CHAMP',
+  'TRAINER_CHAMPION_FIRST_SQUIRTLE',
+  'TRAINER_CHAMPION_FIRST_BULBASAUR',
+  'TRAINER_CHAMPION_FIRST_CHARMANDER',
+  'TRAINER_CHAMPION_REMATCH_SQUIRTLE',
+  'TRAINER_CHAMPION_REMATCH_BULBASAUR',
+  'TRAINER_CHAMPION_REMATCH_CHARMANDER'
+] as const;
+
+export const resetEliteFourProgressForWhiteout = (runtime: ScriptRuntimeState): void => {
+  for (const flag of ELITE_FOUR_RESET_FLAGS) {
+    clearScriptFlag(runtime, flag);
+  }
+  runtime.vars.VAR_MAP_SCENE_POKEMON_LEAGUE = 0;
 };
 
 export const openScriptDialogue = (
@@ -517,6 +631,13 @@ export const applyPendingTrainerBattleOutcome = (
     for (const flag of trainerBattle.victoryFlags) {
       setScriptFlag(runtime, flag);
     }
+    if (trainerBattle.trainerId === 'TRAINER_LEADER_BROCK') {
+      setScriptFlag(runtime, 'FLAG_DEFEATED_BROCK');
+      setScriptFlag(runtime, 'FLAG_DEFEATED_LEADER_BROCK');
+      setScriptFlag(runtime, 'FLAG_BADGE01_GET');
+      setScriptFlag(runtime, 'FLAG_HIDE_PEWTER_CITY_GYM_GUIDE');
+      runtime.vars.VAR_MAP_SCENE_PEWTER_CITY = 1;
+    }
     if (isOakLabRivalTrainer(trainerBattle.trainerId)) {
       return 0;
     }
@@ -640,8 +761,8 @@ const TRAINER_BATTLE_VIRIDIAN_WARREN = createScriptedTrainerBattleFromDecomp('TR
 });
 
 const TRAINER_BATTLE_BROCK = createScriptedTrainerBattleFromDecomp('TRAINER_LEADER_BROCK', {
-  defeatFlag: 'FLAG_DEFEATED_LEADER_BROCK',
-  victoryFlags: ['FLAG_BADGE01_GET']
+  defeatFlag: 'FLAG_DEFEATED_BROCK',
+  victoryFlags: ['FLAG_DEFEATED_LEADER_BROCK', 'FLAG_BADGE01_GET', 'FLAG_HIDE_PEWTER_CITY_GYM_GUIDE']
 });
 
 const TRAINER_BATTLE_LIAM = createScriptedTrainerBattleFromDecomp('TRAINER_CAMPER_LIAM', {
@@ -1127,7 +1248,7 @@ export const prototypeScriptRegistry: Record<string, ScriptHandler> = {
     ], TRAINER_BATTLE_VIRIDIAN_WARREN);
   },
   PewterCity_Gym_EventScript_Brock: ({ dialogue, runtime }) => {
-    if (isScriptFlagSet(runtime, 'FLAG_DEFEATED_LEADER_BROCK')) {
+    if (isScriptFlagSet(runtime, 'FLAG_DEFEATED_BROCK') || isScriptFlagSet(runtime, 'FLAG_DEFEATED_LEADER_BROCK')) {
       openDialogueSequence(dialogue, 'PewterCity_Gym_ObjectEvent_Brock', [
         'There are all kinds of TRAINERS in this huge world of ours.',
         'You appear to be very gifted as a POKéMON TRAINER.',

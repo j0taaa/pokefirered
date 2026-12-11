@@ -15,9 +15,11 @@ import {
   applyPendingTrainerBattleOutcome,
   getRuntimeCoins,
   createScriptRuntimeState,
+  clearTempFieldEventDataForScriptRuntime,
   getRuntimeMoney,
   isOakLabRivalTrainer,
   prototypeScriptRegistry,
+  resetEliteFourProgressForWhiteout,
   syncLegacyPlayTimeVars,
   setRuntimeMoney
 } from '../game/scripts';
@@ -54,9 +56,11 @@ import {
   createBattlePokemonFromFieldPokemon,
   createBattleEncounterState,
   createBattleState,
+  evolveFieldPokemonForBattle,
   getBattlePostResult,
   isBattleBlockingWorld,
   stepBattle,
+  type BattleMove,
   type BattleTypeFlag,
   type BattlePokemonSnapshot
 } from '../game/battle';
@@ -83,6 +87,7 @@ import {
   getSafariZoneBallCount,
   getSafariZoneFlag
 } from '../game/decompSafariZone';
+import { getDecompBattleMove } from '../game/decompBattleData';
 import { resolveWhiteoutRespawnWarp } from '../game/decompHealLocation';
 import { healParty, type FieldPokemonStatus } from '../game/pokemonStorage';
 import {
@@ -105,7 +110,10 @@ import { resolveMapConnectionTransition } from '../game/mapConnections';
 import { resolveFieldInputState } from '../game/fieldInputCoordinator';
 import { evaluatePlayerFieldCollision } from '../game/fieldCollisionCoordinator';
 import { runPostMovementFieldOrder } from '../game/fieldOrderCoordinator';
-import { startPendingTrainerBattleIfReady } from '../game/fieldBattleHandoffCoordinator';
+import {
+  startPendingScriptedWildBattleIfReady,
+  startPendingTrainerBattleIfReady
+} from '../game/fieldBattleHandoffCoordinator';
 import {
   checkForTrainersWantingBattle,
   startFieldTrainerSee,
@@ -128,6 +136,60 @@ import type { FieldPoisonEffectState } from '../game/decompFieldPoison';
 
 const FIXED_STEP_SECONDS = 1 / 60;
 const TEXT_API_SAVE_BLOB_SCHEMA_VERSION = 1;
+const LOW_VALUE_AUTOMATIC_REPLACEMENT_MOVE_IDS = new Set([
+  'GROWL',
+  'TAIL_WHIP',
+  'LEER',
+  'STRING_SHOT',
+  'HARDEN',
+  'WITHDRAW',
+  'DEFENSE_CURL',
+  'FOCUS_ENERGY',
+  'SPLASH',
+  'TELEPORT',
+  'SAND_ATTACK',
+  'SMOKESCREEN',
+  'DOUBLE_TEAM',
+  'FLASH',
+  'POISON_POWDER',
+  'SLEEP_POWDER',
+  'STUN_SPORE',
+  'SUPERSONIC',
+  'CONFUSE_RAY',
+  'LEECH_SEED'
+]);
+const LOW_VALUE_AUTOMATIC_REPLACEMENT_EFFECTS = new Set([
+  'EFFECT_ATTACK_DOWN',
+  'EFFECT_DEFENSE_DOWN',
+  'EFFECT_SPEED_DOWN',
+  'EFFECT_ACCURACY_DOWN',
+  'EFFECT_EVASION_UP',
+  'EFFECT_DEFENSE_UP',
+  'EFFECT_SPECIAL_DEFENSE_UP',
+  'EFFECT_ATTACK_UP',
+  'EFFECT_FOCUS_ENERGY',
+  'EFFECT_SPLASH',
+  'EFFECT_TELEPORT',
+  'EFFECT_POISON',
+  'EFFECT_SLEEP',
+  'EFFECT_PARALYZE',
+  'EFFECT_CONFUSE',
+  'EFFECT_LEECH_SEED'
+]);
+
+export const chooseAutomaticBattleMoveReplacementIndex = (moves: readonly BattleMove[]): number => {
+  const lowValueIndex = moves.findIndex(
+    (move) =>
+      LOW_VALUE_AUTOMATIC_REPLACEMENT_MOVE_IDS.has(move.id) ||
+      (move.power <= 0 && LOW_VALUE_AUTOMATIC_REPLACEMENT_EFFECTS.has(move.effect))
+  );
+  if (lowValueIndex >= 0) {
+    return lowValueIndex;
+  }
+
+  const nonDamagingIndex = moves.findIndex((move) => move.power <= 0);
+  return nonDamagingIndex >= 0 ? nonDamagingIndex : 0;
+};
 
 export interface GameSessionAdapters {
   storage: StorageAdapter;
@@ -250,13 +312,17 @@ export class GameSession {
       map = fieldWorld.map;
       npcs = fieldWorld.npcs;
     };
+    const runCurrentFieldWorldWarpMapScripts = (): void => {
+      syncLocalsFromFieldWorld();
+      runDecompWarpMapScripts();
+    };
     this.applyTextApiWarp = (): boolean => {
       const warpContext = {
         world: fieldWorld,
         player,
         runtime: scriptRuntime,
         loadMapById,
-        runWarpMapScripts: runDecompWarpMapScripts
+        runWarpMapScripts: runCurrentFieldWorldWarpMapScripts
       };
       syncFieldWorldFromLocals();
       const applied = applyResolvedWarpTransition(
@@ -274,7 +340,7 @@ export class GameSession {
         player,
         runtime: scriptRuntime,
         loadMapById,
-        runWarpMapScripts: runDecompWarpMapScripts
+        runWarpMapScripts: runCurrentFieldWorldWarpMapScripts
       };
       syncFieldWorldFromLocals();
       const applied = applyResolvedWarpTransition(
@@ -299,10 +365,11 @@ export class GameSession {
       player.position.x = transition.playerPosition.x;
       player.position.y = transition.playerPosition.y;
       clearPlayerMovement(player, transition.map);
+      clearTempFieldEventDataForScriptRuntime(scriptRuntime);
       setSavedWeatherFromCurrMapHeader(scriptRuntime, transition.map.coordEventWeather);
       doCurrentWeather(scriptRuntime);
       trySetMapSaveWarpStatus(scriptRuntime, transition.map.id);
-      runDecompWarpMapScripts();
+      runCurrentFieldWorldWarpMapScripts();
       syncLocalsFromFieldWorld();
       if (scriptRuntime.lastScriptId === '') {
         scriptRuntime.lastScriptId = null;
@@ -319,7 +386,26 @@ export class GameSession {
     };
 
     const handleSafariRetireConfirmed = () => {
+      const destinationMap = loadMapById('MAP_FUCHSIA_CITY_SAFARI_ZONE_ENTRANCE');
+      if (!destinationMap) {
+        scriptRuntime.lastScriptId = 'safari.retire.failed';
+        return {
+          ok: false,
+          summary: 'Unable to return to the SAFARI ZONE counter.'
+        };
+      }
+      scriptRuntime.vars.VAR_MAP_SCENE_FUCHSIA_CITY_SAFARI_ZONE_ENTRANCE = 1;
       exitSafariMode(scriptRuntime);
+      map = destinationMap;
+      npcs = createMapNpcs(map);
+      player.position.x = 4 * map.tileSize;
+      player.position.y = 1 * map.tileSize;
+      player.facing = 'down';
+      clearPlayerMovement(player, map);
+      clearTempFieldEventDataForScriptRuntime(scriptRuntime);
+      setSavedWeatherFromCurrMapHeader(scriptRuntime, map.coordEventWeather);
+      doCurrentWeather(scriptRuntime);
+      trySetMapSaveWarpStatus(scriptRuntime, map.id);
       scriptRuntime.lastScriptId = 'safari.retire';
       syncBattleStateFromRuntime();
       return {
@@ -335,6 +421,7 @@ export class GameSession {
         return;
       }
 
+      resetEliteFourProgressForWhiteout(scriptRuntime);
       healParty(scriptRuntime.party);
       map = respawnMap;
       npcs = createMapNpcs(map);
@@ -372,6 +459,7 @@ export class GameSession {
       });
 
     const syncBattleStateFromRuntime = () => {
+      scriptRuntime.party = scriptRuntime.party.map(evolveFieldPokemonForBattle);
       const playerParty = scriptRuntime.party.map((member) => createBattlePokemonFromFieldPokemon(member));
       const safariModeActive = getSafariZoneFlag(scriptRuntime);
       const idleMode = safariModeActive
@@ -404,8 +492,34 @@ export class GameSession {
     };
 
     const syncRuntimePartyFromBattle = () => {
+      if (!battle.active && battle.postResult.outcome === 'none') {
+        return;
+      }
       if (battle.playerSide.party.length === 0) {
         return;
+      }
+
+      for (const learnedMove of battle.postResult.pendingMoveLearns) {
+        const pokemon = battle.playerSide.party.find((member) => member.species === learnedMove.species);
+        if (!pokemon || pokemon.moves.some((move) => move.id === learnedMove.moveId)) {
+          continue;
+        }
+
+        const move = getDecompBattleMove(learnedMove.moveId);
+        if (!move) {
+          continue;
+        }
+
+        const learnedBattleMove = {
+          ...move,
+          name: move.displayName,
+          ppRemaining: move.pp
+        };
+        if (pokemon.moves.length >= 4) {
+          pokemon.moves[chooseAutomaticBattleMoveReplacementIndex(pokemon.moves)] = learnedBattleMove;
+        } else {
+          pokemon.moves.push(learnedBattleMove);
+        }
       }
 
       scriptRuntime.party = battle.playerSide.party.map((member) => snapshotToFieldPokemon(member));
@@ -442,6 +556,32 @@ export class GameSession {
         battle.postResult.losses = Math.abs(moneyDelta);
       }
       scriptRuntime.lastScriptId = `battle.trainer.${pending.trainerId.toLowerCase()}.${pending.result}`;
+    };
+
+    const resolvePendingScriptedWildBattleOutcome = () => {
+      const pending = scriptRuntime.pendingScriptedWildBattle;
+      const postResult = getBattlePostResult(battle);
+      if (!pending || !pending.started || pending.resolved || !battle.active || battle.phase !== 'resolved') {
+        return;
+      }
+
+      if (
+        postResult.outcome !== 'won'
+        && postResult.outcome !== 'lost'
+        && postResult.outcome !== 'escaped'
+        && postResult.outcome !== 'caught'
+      ) {
+        return;
+      }
+
+      pending.resolved = true;
+      pending.result = postResult.outcome;
+      scriptRuntime.vars.battleOutcome =
+        postResult.outcome === 'won' ? 1
+          : postResult.outcome === 'lost' ? 2
+            : postResult.outcome === 'escaped' ? 4
+              : 7;
+      scriptRuntime.lastScriptId = `battle.wild.${postResult.outcome}`;
     };
 
     const resolveFinishedBattleAftermath = () => {
@@ -503,8 +643,36 @@ export class GameSession {
       scriptRuntime.pendingTrainerBattle = null;
     };
 
+    const clearFinishedScriptedWildBattleRequest = () => {
+      const pending = scriptRuntime.pendingScriptedWildBattle;
+      if (!pending || !pending.started || !pending.resolved || battle.active || dialogue.active) {
+        return;
+      }
+
+      if (pending.continueScriptSession) {
+        resumeDecompFieldScriptSession(dialogue, {
+          runtime: scriptRuntime,
+          player,
+          speakerId: pending.continueScriptSession.speakerId,
+          session: pending.continueScriptSession.session,
+          npcs
+        });
+      }
+
+      scriptRuntime.pendingScriptedWildBattle = null;
+    };
+
     const maybeStartPendingTrainerBattle = () => {
       startPendingTrainerBattleIfReady({
+        runtime: scriptRuntime,
+        battle,
+        dialogue,
+        map
+      });
+    };
+
+    const maybeStartPendingScriptedWildBattle = () => {
+      startPendingScriptedWildBattleIfReady({
         runtime: scriptRuntime,
         battle,
         dialogue,
@@ -572,7 +740,7 @@ export class GameSession {
           activeFieldAction !== null
         );
 
-        if (!battle.active) {
+        if (!battle.active && battle.postResult.outcome === 'none') {
           syncBattleStateFromRuntime();
         }
 
@@ -589,6 +757,7 @@ export class GameSession {
         applyBattleRewards(battle);
         syncRuntimePartyFromBattle();
         resolvePendingTrainerBattleOutcome();
+        resolvePendingScriptedWildBattleOutcome();
         resolveBattlePayDayMoney();
 
         if (battle.caughtMon) {
@@ -600,6 +769,7 @@ export class GameSession {
 
         resolveFinishedBattleAftermath();
         clearFinishedTrainerBattleRequest();
+        clearFinishedScriptedWildBattleRequest();
 
         if (!battle.active && pendingSafariBattleResult) {
           const safariExitMessages = finalizeSafariBattle(scriptRuntime, pendingSafariBattleResult);
@@ -721,13 +891,14 @@ export class GameSession {
         }
 
         maybeStartPendingTrainerBattle();
+        maybeStartPendingScriptedWildBattle();
 
         const warpContext = {
           world: fieldWorld,
           player,
           runtime: scriptRuntime,
           loadMapById,
-          runWarpMapScripts: runDecompWarpMapScripts
+          runWarpMapScripts: runCurrentFieldWorldWarpMapScripts
         };
 
         syncFieldWorldFromLocals();
@@ -959,6 +1130,7 @@ export class GameSession {
       npcs = createMapNpcs(map);
       applySaveSnapshot(snapshot, map.id, player, scriptRuntime);
       clearPlayerMovement(player, map);
+      clearTempFieldEventDataForScriptRuntime(scriptRuntime);
       trySetMapSaveWarpStatus(scriptRuntime, map.id);
       syncBattleStateFromRuntime();
       pendingSafariBattleResult = null;

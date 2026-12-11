@@ -54,9 +54,27 @@ Use `--port 0` for an ephemeral port; the server prints the bound URL on startup
 ### Endpoints
 
 - `POST /sessions` — create a session
+- `GET /sessions` — list active sessions for monitor UIs
 - `GET /sessions/:id/state` — read the current snapshot
 - `GET /sessions/:id/state?debug=true` — include debug metadata
 - `POST /sessions/:id/actions` — apply a semantic option
+- `POST /sessions/:id/link` — join a semantic link room for cable/wireless/e-Reader pairing
+- `GET /sessions/:id/link/:linkSessionId` — poll link status
+- `POST /sessions/:id/link/:linkSessionId/ready` — set local ready state
+- `POST /sessions/:id/link/:linkSessionId/cancel` — cancel a link search
+- `POST /sessions/:id/link/:linkSessionId/mystery-gift` — send or receive a Mystery Gift payload
+- `POST /sessions/:id/link/:linkSessionId/e-reader` — send, receive, or cancel an e-Reader payload transfer
+- `POST /sessions/:id/link/:linkSessionId/trade` — perform an established semantic link trade between two sessions
+- `POST /sessions/:id/link/:linkSessionId/battle-result` — record an established semantic link battle outcome
+- `POST /sessions/:id/link/:linkSessionId/union-room` — record an established semantic Union Room interaction
+- `POST /sessions/:id/casino/slots/play` — play a semantic Celadon Game Corner slot-machine round
+- `GET /sessions/:id/casino/prizes` — list Celadon Game Corner prizes
+- `POST /sessions/:id/casino/prizes/redeem` — redeem item, TM, or Pokémon prizes for coins
+- `GET /sessions/:id/teachy-tv` — list Teachy TV lessons
+- `GET /sessions/:id/teachy-tv/:lessonId` — play a Teachy TV lesson as text
+- `POST /sessions/:id/minigames/pokemon-jump/play` — play a semantic Pokémon Jump result and award eligible berry prizes
+- `POST /sessions/:id/minigames/dodrio-berry-picking/play` — play a semantic Dodrio Berry Picking result
+- `POST /sessions/:id/minigames/berry-crush/play` — play a semantic Berry Crush result, consume an optional pouch berry, and award Berry Powder
 - `GET /sessions/:id/save` — export a save blob
 - `POST /sessions/:id/load` — import a save blob
 - `DELETE /sessions/:id` — remove a session
@@ -66,6 +84,7 @@ Use `--port 0` for an ephemeral port; the server prints the bound URL on startup
 
 ```bash
 curl -X POST http://127.0.0.1:3000/sessions
+curl http://127.0.0.1:3000/sessions
 curl http://127.0.0.1:3000/sessions/<id>/state?debug=true
 curl -X POST http://127.0.0.1:3000/sessions/<id>/actions \
   -H 'Content-Type: application/json' \
@@ -80,6 +99,19 @@ curl -X DELETE http://127.0.0.1:3000/sessions/<id>
 - Action requests must include the observed `version`; stale actions return `409`.
 - `debug` is omitted by default and only appears when `?debug=true` is requested.
 - Save blobs are portable JSON payloads with `schemaVersion`, `exportedAt`, optional `sessionId`/`checksum`, and `data`.
+- Browser clients can call the API from the Vite dev server; the API responds to JSON CORS preflights for the documented endpoints.
+
+### Browser text API client
+
+Start the REST API and Vite UI in separate terminals:
+
+```bash
+npm run api:build
+npm run api:start -- --port 3000
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/api.html`. The client discovers active API sessions with `GET /sessions`, stores known session IDs in `localStorage`, lets you create and switch between multiple sessions, applies only action IDs returned by the current snapshot, and shows the current summary/details, options, badges, party, location, mode, version, and Hall of Fame state. Live refresh is on by default, so a browser monitor follows progress made by an AI or script using the REST API directly.
 
 ### Verification commands
 
@@ -89,6 +121,17 @@ npm run test -- --run
 npm run build
 npm run api:build
 ```
+
+### Current text API audit status
+
+The text API is proven through the full main-story Hall of Fame route and all required normal-game coverage categories listed in `src/api/coverageMatrix.ts`.
+
+- `link/multiplayer` is covered by text API session pairing, readiness, status, cancel, Mystery Gift, e-Reader, semantic trades, link battle result records, and Union Room interaction records.
+- `scripted services` are covered by semantic dialogue/menu/party primitives plus trace markers for daycare, in-game trades, move tutor/relearner, fossil lab, and Game Corner prize flows.
+- `postgame facilities` are covered by map/warp registration plus trace markers for Trainer Tower, Sevii postgame events, Mystery Gift delivery paths, and legendary/event island flows.
+- `minigames/casino` is covered by semantic slot-machine play, Game Corner prize redemption, Teachy TV playback, Pokémon Jump and Dodrio Berry Picking prize awards, and Berry Crush Berry Powder awards.
+
+See `.sisyphus/evidence/text-api-normal-game-coverage-audit.md` for the current evidence-backed audit.
 
 ## Implementation overview
 

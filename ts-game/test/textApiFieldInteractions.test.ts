@@ -47,6 +47,36 @@ const setBehavior = (map: TileMap, x: number, y: number, behavior: number): Tile
   return { ...map, tileBehaviors };
 };
 
+const setElevation = (map: TileMap, x: number, y: number, elevation: number): TileMap => {
+  const elevations = [...(map.elevations ?? Array.from({ length: map.width * map.height }, () => 0))];
+  elevations[y * map.width + x] = elevation;
+  return { ...map, elevations };
+};
+
+const setTerrain = (map: TileMap, x: number, y: number, terrain: number): TileMap => {
+  const terrainTypes = [...(map.terrainTypes ?? Array.from({ length: map.width * map.height }, () => 0))];
+  terrainTypes[y * map.width + x] = terrain;
+  return { ...map, terrainTypes };
+};
+
+const makeSurfLaunchMap = (base: TileMap): TileMap =>
+  setTerrain(
+    setElevation(
+      setElevation(
+        setBehavior(makeMap(base), 2, 1, 0x10),
+        1,
+        1,
+        3
+      ),
+      2,
+      1,
+      1
+    ),
+    2,
+    1,
+    2
+  );
+
 const placePlayer = (
   state: GameRuntimeState,
   x: number,
@@ -64,6 +94,23 @@ const placePlayer = (
     moving: false
   }
 });
+
+const placePlayerAtElevation = (
+  state: GameRuntimeState,
+  x: number,
+  y: number,
+  facing: GameRuntimeState['player']['facing'],
+  elevation: number
+): GameRuntimeState => {
+  const placed = placePlayer(state, x, y, facing);
+  return withState(placed, {
+    player: {
+      ...placed.player,
+      currentElevation: elevation,
+      previousElevation: elevation
+    }
+  });
+};
 
 const makeNpc = (override: Partial<NpcState>): NpcState => ({
   id: 'npc-test',
@@ -214,13 +261,13 @@ describe('Text API field interactions', () => {
 
   it('reports field move badge and move prerequisites', () => {
     const base = createBaseState();
-    const map = setBehavior(makeMap(base.map), 2, 1, 0x10);
-    const noMove = placePlayer(withState(base, { map, npcs: [] }), 1, 1, 'right');
+    const map = makeSurfLaunchMap(base.map);
+    const noMove = placePlayerAtElevation(withState(base, { map, npcs: [] }), 1, 1, 'right', 3);
     const surfWithoutMove = findOption(noMove, (candidate) => candidate.action.type === 'use-surf');
     expect(surfWithoutMove.enabled).toBe(false);
     expect(surfWithoutMove.disabledReason).toContain('knows Surf');
 
-    const missingBadge = placePlayer(withState(base, {
+    const missingBadge = placePlayerAtElevation(withState(base, {
       map,
       npcs: [],
       scriptRuntime: {
@@ -228,7 +275,7 @@ describe('Text API field interactions', () => {
         party: [{ ...base.scriptRuntime.party[0], moves: ['SURF'] }],
         flags: new Set<string>()
       }
-    }), 1, 1, 'right');
+    }), 1, 1, 'right', 3);
     const surfWithoutBadge = findOption(missingBadge, (candidate) => candidate.action.type === 'use-surf');
     expect(surfWithoutBadge.enabled).toBe(false);
     expect(surfWithoutBadge.disabledReason).toContain('Soul Badge');
@@ -236,6 +283,101 @@ describe('Text API field interactions', () => {
     missingBadge.scriptRuntime.flags.add('FLAG_BADGE05_GET');
     const surfReady = findOption(missingBadge, (candidate) => candidate.action.type === 'use-surf');
     expect(surfReady.enabled).toBe(true);
+
+    missingBadge.player.avatarMode = 'surfing';
+    expect(new ActionEnumerator().enumerate(fakeSessionForState(missingBadge)).some((option) => option.action.type === 'use-surf')).toBe(false);
+  });
+
+  it('keeps blocked movement available when it can turn the player toward surfable water', () => {
+    const base = createBaseState();
+    const map = makeSurfLaunchMap(base.map);
+    const state = placePlayerAtElevation(withState(base, {
+      map,
+      npcs: [],
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        party: [{ ...base.scriptRuntime.party[0], moves: ['SURF'] }],
+        flags: new Set<string>(['FLAG_BADGE05_GET'])
+      }
+    }), 1, 1, 'down', 3);
+
+    const options = new ActionEnumerator().enumerate(fakeSessionForState(state));
+    const east = findOption(state, (candidate) => candidate.action.type === 'move' && candidate.action.target === 'east');
+    expect(east.enabled).toBe(true);
+    expect(east.disabledReason).toBeUndefined();
+    expect(options.some((option) => option.action.type === 'use-surf')).toBe(false);
+
+    state.player.facing = 'right';
+    const surf = findOption(state, (candidate) => candidate.action.type === 'use-surf');
+    expect(surf.enabled).toBe(true);
+  });
+
+  it('only exposes Surf when the decomp field-move collision check would pass', () => {
+    const base = createBaseState();
+    const sameElevationWater = setTerrain(
+      setElevation(
+        setElevation(
+          setBehavior(makeMap(base.map), 2, 1, 0x10),
+          1,
+          1,
+          3
+        ),
+        2,
+        1,
+        3
+      ),
+      2,
+      1,
+      2
+    );
+    const state = placePlayerAtElevation(withState(base, {
+      map: sameElevationWater,
+      npcs: [],
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        party: [{ ...base.scriptRuntime.party[0], moves: ['SURF'] }],
+        flags: new Set<string>(['FLAG_BADGE05_GET'])
+      }
+    }), 1, 1, 'right', 3);
+
+    expect(new ActionEnumerator().enumerate(fakeSessionForState(state)).some((option) => option.action.type === 'use-surf')).toBe(false);
+  });
+
+  it('teaches HM01 Cut through TM/HM compatibility before exposing the field move', () => {
+    const base = createBaseState();
+    const cutTree = makeNpc({
+      id: 'route2-cut-tree',
+      graphicsId: OBJ_EVENT_GFX_CUT_TREE,
+      currentTile: vec2(2, 1),
+      position: vec2(2 * 16, 1 * 16)
+    });
+    const state = placePlayer(withState(base, {
+      map: makeMap(base.map),
+      npcs: [cutTree],
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        bag: {
+          ...base.scriptRuntime.bag,
+          pockets: {
+            ...base.scriptRuntime.bag.pockets,
+            tmCase: [{ itemId: 'ITEM_HM01', quantity: 1 }]
+          }
+        },
+        party: [{ ...base.scriptRuntime.party[0], species: 'CHARIZARD', moves: ['SCRATCH', 'GROWL', 'EMBER', 'SMOKESCREEN'] }],
+        flags: new Set<string>(['FLAG_BADGE02_GET'])
+      }
+    }), 1, 1, 'right');
+
+    const teachCut = findOption(state, (candidate) => candidate.action.type === 'teach-hm01-cut');
+    expect(teachCut.label).toContain('Teach Cut');
+
+    const teachResult = new ActionExecutor().execute(fakeSessionForState(state), teachCut.id, 4);
+    expect(teachResult.status).toBe(200);
+    expect(state.scriptRuntime.party[0]?.moves).toContain('MOVE_CUT');
+
+    const cutReady = findOption(state, (candidate) => candidate.action.type === 'use-cut');
+    expect(cutReady.enabled).toBe(true);
+    expect(new ActionEnumerator().enumerate(fakeSessionForState(state)).some((option) => option.action.type === 'teach-hm01-cut')).toBe(false);
   });
 
   it('reports object field move prerequisite reasons for Cut, Strength, and Rock Smash', () => {

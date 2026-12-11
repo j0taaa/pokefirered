@@ -57,7 +57,23 @@ describe('Text API snapshots', () => {
 
   it('omits debug metadata by default and includes it only when requested', () => {
     const { manager, session } = createObservedSession();
-    addBagItem(session.gameSession.getRuntimeState().scriptRuntime.bag, 'ITEM_OAKS_PARCEL', 1);
+    const runtime = session.gameSession.getRuntimeState().scriptRuntime;
+    addBagItem(runtime.bag, 'ITEM_OAKS_PARCEL', 1);
+    runtime.startMenu.hasPokemon = true;
+    runtime.party.push({
+      species: 'CHARMANDER',
+      level: 8,
+      maxHp: 23,
+      hp: 23,
+      attack: 13,
+      defense: 11,
+      speed: 14,
+      spAttack: 15,
+      spDefense: 12,
+      catchRate: 45,
+      types: ['fire'],
+      status: 'none'
+    });
 
     const normalSnapshot = observer.observe(session.gameSession);
     const debugSnapshot = observer.observe(session.gameSession, { debug: true });
@@ -73,7 +89,106 @@ describe('Text API snapshots', () => {
       inventory: expect.objectContaining({
         keyItems: ['ITEM_OAKS_PARCEL']
       }),
+      party: expect.arrayContaining([
+        expect.objectContaining({
+          index: 0,
+          slotId: 'party-0',
+          isLead: true,
+          isOriginalStarter: false,
+          species: 'CHARMANDER',
+          level: 8,
+          hp: 23,
+          maxHp: 23,
+          status: 'none',
+          moves: expect.any(Array),
+          movePpRemaining: expect.any(Array)
+        })
+      ]),
+      progression: expect.objectContaining({
+        flags: expect.any(Array),
+        starter: expect.objectContaining({
+          hasPokemon: true,
+          starterAcquired: false,
+          starterSequenceComplete: false
+        }),
+        gameStats: expect.objectContaining({
+          GAME_STAT_ENTERED_HOF: expect.any(Number)
+        })
+      }),
+      routeGuidance: expect.objectContaining({
+        intent: 'return-oaks-parcel-to-professor-oak',
+        note: expect.stringContaining('Oak parcel')
+      }),
       internal: expect.any(Object)
+    }));
+
+    manager.deleteSession(session.id);
+  });
+
+  it('separates starter possession from starter sequence completion in debug metadata', () => {
+    const { manager, session } = createObservedSession();
+    const runtime = session.gameSession.getRuntimeState().scriptRuntime;
+    runtime.startMenu.hasPokemon = true;
+    runtime.party.push({
+      species: 'CHARMANDER',
+      level: 5,
+      maxHp: 19,
+      hp: 19,
+      attack: 11,
+      defense: 10,
+      speed: 12,
+      spAttack: 11,
+      spDefense: 10,
+      catchRate: 45,
+      types: ['fire'],
+      status: 'none'
+    });
+    runtime.flags.delete('FLAG_SYS_POKEMON_GET');
+
+    const before = observer.observe(session.gameSession, { debug: true });
+    runtime.flags.add('FLAG_SYS_POKEMON_GET');
+    const after = observer.observe(session.gameSession, { debug: true });
+
+    expect(before.debug).toEqual(expect.objectContaining({
+      progression: expect.objectContaining({
+        starter: expect.objectContaining({
+          hasPokemon: true,
+          starterAcquired: false,
+          starterSequenceComplete: false
+        })
+      })
+    }));
+    expect(after.debug).toEqual(expect.objectContaining({
+      party: expect.arrayContaining([
+        expect.objectContaining({ slotId: 'party-0', isLead: true, isOriginalStarter: true })
+      ]),
+      progression: expect.objectContaining({
+        starter: expect.objectContaining({
+          hasPokemon: true,
+          starterAcquired: true,
+          starterSequenceComplete: true
+        })
+      })
+    }));
+
+    manager.deleteSession(session.id);
+  });
+
+  it('marks recent whiteout recovery in debug metadata', () => {
+    const { manager, session } = createObservedSession();
+    const state = session.gameSession.getRuntimeState();
+    state.scriptRuntime.lastScriptId = 'battle.whiteout.respawn';
+
+    const snapshot = observer.observe(session.gameSession, { debug: true });
+
+    expect(snapshot.debug).toEqual(expect.objectContaining({
+      events: expect.objectContaining({
+        lastMajorEvent: expect.objectContaining({
+          type: 'whiteout',
+          respawnReason: 'battle-loss',
+          source: 'battle.whiteout.respawn'
+        })
+      })
     }));
 
     manager.deleteSession(session.id);
@@ -148,6 +263,64 @@ describe('Text API snapshots', () => {
     for (const [mode, state] of Object.entries(modeStates) as Array<[TextApiMode, GameRuntimeState]>) {
       expect(snapshotForState(state).mode).toBe(mode);
     }
+
+    manager.deleteSession(session.id);
+  });
+
+  it('does not treat a stored dynamic warp destination as an active transition', () => {
+    const { manager, session } = createObservedSession();
+    const base = session.gameSession.getRuntimeState();
+    const dynamicWarpState = withState(base, {
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        dynamicWarp: {
+          mapId: base.map.id,
+          warpId: 255,
+          x: 1,
+          y: 1
+        }
+      }
+    });
+
+    expect(snapshotForState(dynamicWarpState).mode).toBe('overworld');
+
+    manager.deleteSession(session.id);
+  });
+
+  it('does not treat the recorded fall-warp counter as an active transition task', () => {
+    const { manager, session } = createObservedSession();
+    const base = session.gameSession.getRuntimeState();
+    const fallWarpState = withState(base, {
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        fieldEffects: {
+          ...base.scriptRuntime.fieldEffects,
+          fallWarpCount: 1
+        }
+      }
+    });
+
+    expect(snapshotForState(fallWarpState).mode).toBe('overworld');
+
+    manager.deleteSession(session.id);
+  });
+
+  it('does not keep the API script-locked for a stale field camera after scripts finish', () => {
+    const { manager, session } = createObservedSession();
+    const base = session.gameSession.getRuntimeState();
+    const cameraState = withState(base, {
+      scriptRuntime: {
+        ...base.scriptRuntime,
+        fieldCamera: {
+          active: true,
+          position: { x: 0, y: 0 },
+          facing: 'up',
+          initialFacing: 'up'
+        }
+      }
+    });
+
+    expect(snapshotForState(cameraState).mode).toBe('overworld');
 
     manager.deleteSession(session.id);
   });

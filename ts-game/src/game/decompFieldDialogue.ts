@@ -32,11 +32,20 @@ import {
   getPartySizeConstant,
   setFieldEffectArgument
 } from './decompFldEffStrength';
+import { GAME_STAT_USED_CUT } from './decompFldEffCut';
 import { doFieldEffectRockSmash } from './decompFldEffRockSmash';
 import { doFieldEffectDig } from './decompFldEffDig';
 import { doFieldEffectTeleport } from './decompFldEffTeleport';
 import { doFieldEffectSweetScent } from './decompFldEffSweetScent';
+import {
+  createDecompSaveRuntime,
+  GAME_STAT_ENTERED_HOF as SAVE_GAME_STAT_ENTERED_HOF,
+  HandleSavingData,
+  SAVE_HALL_OF_FAME
+} from './decompSave';
+import { setRespawn } from './decompHealLocation';
 import { addMoney, getMoney, removeMoney } from './decompMoney';
+import { getSilphCoDoorFlagByIndex } from './silphCoDoors';
 import {
   clearPlayerHeldMovementAndUnfreezeObjectEvents,
   freezeObjectsWaitForPlayer,
@@ -151,6 +160,7 @@ import {
   addPokedexSeenSpecies,
   getFieldPokemonDisplayName,
   getSpeciesDisplayName,
+  healParty,
   type FieldPokemon
 } from './pokemonStorage';
 import type { ScriptRuntimeState } from './scripts';
@@ -265,6 +275,7 @@ const IGNORED_SCRIPT_COMMANDS = [
   'waitfieldeffect',
   'waitse',
   'waitmoncry',
+  'delay',
   '.align'
 ] as const;
 
@@ -355,6 +366,10 @@ interface RockSmashFieldEffectState {
   kind: 'rockSmashFieldEffect';
 }
 
+interface CutTreeFieldEffectState {
+  kind: 'cutTreeFieldEffect';
+}
+
 interface DigFieldEffectState {
   kind: 'digFieldEffect';
 }
@@ -408,6 +423,7 @@ type SpecialState =
   | DaycareLevelMenuState
   | StrengthFieldEffectState
   | RockSmashFieldEffectState
+  | CutTreeFieldEffectState
   | DigFieldEffectState
   | TeleportFieldEffectState
   | SweetScentFieldEffectState
@@ -1355,6 +1371,10 @@ const resolveScriptValue = (
     return runtimeValue;
   }
 
+  if (trimmed.startsWith('VAR_')) {
+    return 0;
+  }
+
   if (trimmed in SCRIPT_VALUE_CONSTANTS) {
     return SCRIPT_VALUE_CONSTANTS[trimmed];
   }
@@ -1925,6 +1945,14 @@ const startDecompScriptMovement = (
   const target = resolveMovementTarget(targetToken, dialogue, runtime, player, npcs);
   const actionScript = getDecompMovementActionScript(movementLabel);
   if (!actionScript) {
+    return;
+  }
+
+  if (movementLabel === 'Movement_CutTreeDown') {
+    if (target.actor) {
+      applyDecompMovementScript(target.actor, movementLabel, player);
+    }
+    session.movingLocalId = LOCALID_NONE;
     return;
   }
 
@@ -3576,10 +3604,7 @@ const runDecompSpecial = (
 ): 'continue' | 'pause' | 'unhandled' => {
   switch (specialName) {
     case 'HealPlayerParty':
-      for (const pokemon of runtime.party) {
-        pokemon.hp = pokemon.maxHp;
-        pokemon.status = 'none';
-      }
+      healParty(runtime.party);
       return 'continue';
     case 'SetSeenMon': {
       const speciesId = resolveSpeciesIdToken('VAR_0x8004', runtime, player);
@@ -3591,6 +3616,11 @@ const runDecompSpecial = (
     case 'SetHiddenItemFlag':
       if (session.hiddenItemFlag) {
         runtime.flags.add(session.hiddenItemFlag);
+      } else {
+        const silphDoorFlag = getSilphCoDoorFlagByIndex(Number(runtime.vars.VAR_TEMP_1 ?? 0));
+        if (silphDoorFlag) {
+          runtime.flags.add(silphDoorFlag);
+        }
       }
       return 'continue';
     case 'IsMonOTIDNotPlayers': {
@@ -4128,6 +4158,16 @@ const runDecompSpecial = (
   }
 };
 
+const saveHallOfFameRecord = (runtime: ScriptRuntimeState): void => {
+  const saveRuntime = createDecompSaveRuntime({
+    gameStats: new Map([[SAVE_GAME_STAT_ENTERED_HOF, runtime.gameStats.GAME_STAT_ENTERED_HOF ?? 0]])
+  });
+  HandleSavingData(saveRuntime, SAVE_HALL_OF_FAME);
+  const enteredHallOfFame = saveRuntime.gameStats.get(SAVE_GAME_STAT_ENTERED_HOF) ?? 0;
+  runtime.gameStats.GAME_STAT_ENTERED_HOF = enteredHallOfFame;
+  runtime.vars['gameStat.GAME_STAT_ENTERED_HOF'] = enteredHallOfFame;
+};
+
 const continueSpecialState = (
   dialogue: DialogueState,
   runtime: ScriptRuntimeState,
@@ -4209,6 +4249,11 @@ const continueSpecialState = (
   }
 
   if (specialState.kind === 'rockSmashFieldEffect') {
+    session.specialState = null;
+    return false;
+  }
+
+  if (specialState.kind === 'cutTreeFieldEffect') {
     session.specialState = null;
     return false;
   }
@@ -4589,7 +4634,22 @@ const continueFieldScriptSession = (
     const msgboxMatch = line.match(/^msgbox\s+([A-Za-z0-9_]+)(?:,\s*([A-Za-z0-9_]+))?/u);
     if (msgboxMatch) {
       session.loadedPointerTextLabel = msgboxMatch[1];
-      const stdLabel = resolveStdScriptLabel(msgboxMatch[2] ?? 'MSGBOX_DEFAULT');
+      const msgboxType = msgboxMatch[2] ?? 'MSGBOX_DEFAULT';
+      if (msgboxType === 'MSGBOX_DEFAULT' || msgboxType === '4') {
+        const pages = getTextPagesForLabel(msgboxMatch[1], runtime);
+        if (!pages || pages.length === 0) {
+          finishDialogueSession(dialogue);
+          return;
+        }
+        openDialoguePages(dialogue, dialogue.speakerId ?? 'system', pages, {
+          frame: session.messageBoxFrame,
+          autoScroll: session.messageBoxAutoScroll,
+          textSpeed: runtime.options.textSpeed
+        });
+        session.waitingFor = 'text';
+        return;
+      }
+      const stdLabel = resolveStdScriptLabel(msgboxType);
       if (!stdLabel) {
         finishDialogueSession(dialogue);
         return;
@@ -4945,7 +5005,7 @@ const continueFieldScriptSession = (
         tilemapLeft: definition.tilemapLeft,
         tilemapTop: definition.tilemapTop,
         maxVisibleOptions: definition.maxShowed,
-        reopenAfterSelection: !definition.closeOnChoose,
+        reopenAfterSelection: !definition.closeOnChoose && !/ELEVATOR|FLOORS/iu.test(definition.id),
         listMenuId: definition.id
       });
       if (nextCommandIsWaitState(session)) {
@@ -5097,6 +5157,12 @@ const continueFieldScriptSession = (
       continue;
     }
 
+    const setRespawnMatch = line.match(/^setrespawn\s+([A-Za-z0-9_]+)$/u);
+    if (setRespawnMatch) {
+      setRespawn(runtime, setRespawnMatch[1]);
+      continue;
+    }
+
     const scriptWarpMatch = line.match(/^(warp|warpspinenter)\s+(.+)$/u);
     if (scriptWarpMatch) {
       const destination = parseWarpDestinationArgs(scriptWarpMatch[2], runtime, player);
@@ -5193,17 +5259,28 @@ const continueFieldScriptSession = (
       switch (doFieldEffectMatch[1]) {
         case 'FLDEFF_POKECENTER_HEAL':
           continue;
+        case 'FLDEFF_HALL_OF_FAME_RECORD':
+          saveHallOfFameRecord(runtime);
+          continue;
         case 'FLDEFF_USE_STRENGTH':
           doFieldEffectStrength(runtime, dialogue, session);
           continue;
         case 'FLDEFF_USE_SURF':
-          if (player) forcePlayerToStartSurfing(player);
+          if (player) {
+            forcePlayerToStartSurfing(player);
+            moveActorTiles(player, player.facing, 1);
+            runtime.vars.helpContext = HELPCONTEXT_SURFING;
+          }
           continue;
         case 'FLDEFF_USE_WATERFALL':
           runtime.vars.usedWaterfallFieldEffect = 1;
           continue;
         case 'FLDEFF_USE_ROCK_SMASH':
           doFieldEffectRockSmash(runtime, dialogue, session);
+          continue;
+        case 'FLDEFF_USE_CUT_ON_TREE':
+          runtime.vars[`gameStat.${GAME_STAT_USED_CUT}`] = (runtime.vars[`gameStat.${GAME_STAT_USED_CUT}`] ?? 0) + 1;
+          session.specialState = { kind: 'cutTreeFieldEffect' };
           continue;
         case 'FLDEFF_USE_DIG':
           doFieldEffectDig(runtime, session, player);
@@ -5229,6 +5306,12 @@ const continueFieldScriptSession = (
     const setFlagMatch = line.match(/^setflag\s+([A-Za-z0-9_]+)/u);
     if (setFlagMatch) {
       runtime.flags.add(setFlagMatch[1]);
+      continue;
+    }
+
+    const setWorldMapFlagMatch = line.match(/^setworldmapflag\s+([A-Za-z0-9_]+)/u);
+    if (setWorldMapFlagMatch) {
+      runtime.flags.add(setWorldMapFlagMatch[1]);
       continue;
     }
 
@@ -5608,6 +5691,45 @@ const continueFieldScriptSession = (
       continue;
     }
 
+    const setWildBattleMatch = line.match(/^setwildbattle\s+(.+)$/u);
+    if (setWildBattleMatch) {
+      const args = parseCommandArgs(setWildBattleMatch[1]);
+      const speciesId = resolveSpeciesIdToken(args[0] ?? '', runtime, player);
+      if (!speciesId) {
+        finishDialogueSession(dialogue);
+        return;
+      }
+      const opponent = createBattlePokemonFromSpecies(
+        speciesId,
+        Math.max(1, resolveNumericExpression(args[1] ?? '1', runtime, player))
+      );
+      const heldItemId = args[2] ? resolveItemIdToken(args[2], runtime, player) : null;
+      if (heldItemId) {
+        opponent.heldItemId = heldItemId;
+      }
+      runtime.pendingScriptedWildBattle = {
+        opponentParty: [opponent],
+        started: false,
+        resolved: false,
+        result: null,
+        continueScriptSession: null
+      };
+      continue;
+    }
+
+    if (line === 'dowildbattle') {
+      if (!runtime.pendingScriptedWildBattle) {
+        finishDialogueSession(dialogue);
+        return;
+      }
+      runtime.pendingScriptedWildBattle.continueScriptSession = {
+        speakerId: dialogue.speakerId ?? 'system',
+        session: cloneFieldScriptSession(session)
+      };
+      finishDialogueSession(dialogue);
+      return;
+    }
+
     const incrementGameStatMatch = line.match(/^incrementgamestat\s+([A-Za-z0-9_]+)/u);
     if (incrementGameStatMatch) {
       runtime.vars[`gameStat.${incrementGameStatMatch[1]}`] = (runtime.vars[`gameStat.${incrementGameStatMatch[1]}`] ?? 0) + 1;
@@ -5634,6 +5756,7 @@ const continueFieldScriptSession = (
 
     if (line.startsWith('special ')
       || line.startsWith('buffer')
+      || line.startsWith('setmetatile ')
       || line.startsWith('waitstate')
       || line.startsWith('drawbox ')
       || line.startsWith('erasebox ')) {
@@ -6248,6 +6371,13 @@ export const stepDecompFieldDialogue = (
   const session = dialogue.scriptSession;
   if (!session) {
     return false;
+  }
+
+  if (session.specialState?.kind === 'cutTreeFieldEffect') {
+    session.specialState = null;
+    session.waitingFor = null;
+    continueFieldScriptSession(dialogue, runtime, player, npcs);
+    return true;
   }
 
   if (session.specialState?.kind === 'paletteFade') {

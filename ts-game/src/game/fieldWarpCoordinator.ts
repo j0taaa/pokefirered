@@ -1,6 +1,6 @@
 import { clearPlayerMovement, resolveInputDirection, type PlayerState, type StepPlayerResult } from './player';
 import { createMapNpcs, type NpcState } from './npc';
-import type { ScriptRuntimeState } from './scripts';
+import { clearTempFieldEventDataForScriptRuntime, type ScriptRuntimeState } from './scripts';
 import { doCurrentWeather, setSavedWeatherFromCurrMapHeader } from './decompFieldWeatherUtil';
 import { trySetMapSaveWarpStatus } from './decompSaveLocation';
 import { applyWarpTransitionEffect } from './warpEffects';
@@ -39,11 +39,35 @@ const replaceMap = (
   context.player.position.x = x;
   context.player.position.y = y;
   clearPlayerMovement(context.player, map);
+  clearTempFieldEventDataForScriptRuntime(context.runtime);
   setSavedWeatherFromCurrMapHeader(context.runtime, map.coordEventWeather);
   doCurrentWeather(context.runtime);
   trySetMapSaveWarpStatus(context.runtime, map.id);
   context.runWarpMapScripts();
   context.runtime.lastScriptId = lastScriptId;
+};
+
+const OUTDOOR_MAP_TYPES = new Set(['town', 'city', 'route', 'MAP_TYPE_TOWN', 'MAP_TYPE_CITY', 'MAP_TYPE_ROUTE']);
+
+const isOutdoorMap = (map: TileMap): boolean => OUTDOOR_MAP_TYPES.has(map.mapType ?? '');
+
+const maybeUpdateEscapeWarp = (
+  context: FieldWarpCoordinatorContext,
+  destinationMap: TileMap
+): void => {
+  if (!isOutdoorMap(context.world.map) || destinationMap.allowEscaping !== true) {
+    return;
+  }
+  const tile = context.player.currentTile ?? {
+    x: Math.floor(context.player.position.x / context.world.map.tileSize),
+    y: Math.floor(context.player.position.y / context.world.map.tileSize)
+  };
+  context.runtime.escapeWarp = {
+    mapId: context.world.map.id,
+    warpId: -1,
+    x: tile.x,
+    y: tile.y
+  };
 };
 
 export const applyPendingScriptWarp = (context: FieldWarpCoordinatorContext): boolean => {
@@ -74,6 +98,7 @@ export const applyResolvedWarpTransition = (
 ): boolean => {
   const map = context.world.map;
   if (warpTransition.status === 'resolved' && warpTransition.destinationMap && warpTransition.playerPosition) {
+    maybeUpdateEscapeWarp(context, warpTransition.destinationMap);
     applyWarpTransitionEffect(context.runtime, context.player, warpTransition);
     replaceMap(
       context,
@@ -128,7 +153,9 @@ export const resolveStepWarpTransition = (
       allowArrowWarp: heldDirection === context.player.facing,
       allowDirectionalStairWarp: stepResult.collision?.result === 'directionalStairWarp'
     })
-    : resolveFacingDoorWarpTransition(map, context.player, stepResult.attemptedDirection, context.loadMapById, context.runtime.dynamicWarp);
+    : stepResult.collision?.result === 'impassable'
+      ? resolveFacingDoorWarpTransition(map, context.player, stepResult.attemptedDirection, context.loadMapById, context.runtime.dynamicWarp)
+      : { status: 'none' };
 };
 
 export const tryApplyArrowWarpBeforeMovement = (

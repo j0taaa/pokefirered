@@ -1,14 +1,23 @@
 import type { GameSession } from '../core/gameSession';
+import { removeBagItem } from '../game/bag';
 import { getBattleBagChoices } from '../game/battle';
-import { evaluateFieldCollision, getDirectionVector } from '../game/fieldCollision';
+import { evaluateFieldCollision, getDirectionVector, MetatileAtCoordsIsWaterTile, type FieldCollisionEvaluation } from '../game/fieldCollision';
+import { withEliteFourDoorCollision } from '../game/eliteFourDoors';
 import { fieldUseFuncRod, getFishingRodSecondaryId } from '../game/decompFishing';
 import { getNpcRuntimeObject, isNpcVisible } from '../game/npc';
 import { getPlayerRuntimeObject } from '../game/player';
+import { forcePlayerToStartSurfing } from '../game/playerAvatarTransition';
+import { withPokemonMansionSwitchCollision } from '../game/pokemonMansionSwitches';
+import { withSilphCoDoorCollision } from '../game/silphCoDoors';
+import { withVermilionGymLockCollision } from '../game/vermilionGymLocks';
+import { withCinnabarGymQuizDoorCollision } from '../game/cinnabarGymQuizDoors';
+import { findWarpAtTile, MetatileBehavior_IsWarpDoor } from '../game/warps';
 import type { InputSnapshot } from '../input/inputState';
 import { loadMapById } from '../world/mapSource';
-import { getCollisionTilePosition, type TileDirection } from '../world/tileMap';
+import { getCollisionTilePosition, MapGridGetElevationAt, MapGridGetMetatileBehaviorAt, type TileDirection, type TileMap } from '../world/tileMap';
 import { ActionEnumerator } from './actionEnumerator';
 import { determineTextApiMode, StateObserver } from './stateObserver';
+import { HM_TEACHING_DESCRIPTORS, teachHmToPartySlot } from './tmhmTeaching';
 import type { TextApiAction, TextApiActionResult, TextApiError, TextApiOption } from './textApiTypes';
 
 export interface ActionResult {
@@ -32,6 +41,12 @@ interface PathStep {
   readonly direction: TileDirection;
   readonly x: number;
   readonly y: number;
+}
+
+interface ActionExecutionFailure {
+  readonly code: string;
+  readonly message: string;
+  readonly details?: TextApiError['details'];
 }
 
 const neutralInput = (): InputSnapshot => ({
@@ -82,6 +97,15 @@ const numericValue = (action: TextApiAction): number | null =>
 const textApiError = (code: string, message: string, details?: TextApiError['details']): TextApiError =>
   details === undefined ? { code, message } : { code, message, details };
 
+const navigationFailure = (message: string, details?: TextApiError['details']): ActionExecutionFailure => ({
+  code: 'navigation_unreachable',
+  message,
+  ...(details === undefined ? {} : { details })
+});
+
+const isNavigablePathCollision = (collision: FieldCollisionEvaluation): boolean =>
+  collision.result === 'none' || collision.result === 'ledgeJump';
+
 const isNavigationTargetValue = (value: unknown): value is NavigationTargetValue => {
   if (!value || typeof value !== 'object') {
     return false;
@@ -123,7 +147,11 @@ export class ActionExecutor {
       );
     }
 
-    this.dispatch(session, option);
+    const failure = this.dispatch(session, option);
+    if (failure) {
+      return this.error(session, 400, failure.code, failure.message, failure.details);
+    }
+
     const newVersion = currentVersion + 1;
     setVersion(session, newVersion);
 
@@ -155,7 +183,7 @@ export class ActionExecutor {
     };
   }
 
-  private dispatch(session: GameSession, option: TextApiOption): void {
+  private dispatch(session: GameSession, option: TextApiOption): ActionExecutionFailure | undefined {
     const { action } = option;
     switch (action.type) {
       case 'wait':
@@ -180,11 +208,28 @@ export class ActionExecutor {
         return;
       case 'use-surf':
       case 'use-waterfall':
+        if (action.type === 'use-surf' && this.resumeSurfingIfAlreadyOnWater(session)) {
+          return;
+        }
         this.stepFieldMovePrompt(session);
         return;
+      case 'teach-hm01-cut':
+      case 'teach-hm03-surf': {
+        const targetIndex = numericValue(action);
+        const hm = HM_TEACHING_DESCRIPTORS.find((descriptor) => descriptor.actionType === action.type);
+        if (!hm || targetIndex === null || !teachHmToPartySlot(session.getRuntimeState().scriptRuntime, targetIndex, hm)) {
+          return {
+            code: 'tmhm_teach_failed',
+            message: `${hm?.itemId ?? 'TM/HM'} ${hm?.label ?? 'move'} cannot be taught to that party member right now.`
+          };
+        }
+        return;
+      }
       case 'fish':
         this.stepFishing(session, action.value);
         return;
+      case 'use-escape-rope':
+        return this.useEscapeRope(session);
       case 'openMenu':
         session.step(withInput({ start: true, startPressed: true }));
         return;
@@ -236,6 +281,11 @@ export class ActionExecutor {
         this.chooseIndexThenConfirm(session, targetIndex, session.getRuntimeState().battle.selectedBagIndex);
         return;
       }
+      case 'battleItemTarget': {
+        const targetIndex = numericValue(action);
+        this.chooseIndexThenConfirm(session, targetIndex ?? 0, session.getRuntimeState().battle.selectedPartyIndex);
+        return;
+      }
       case 'battlePartySwitch':
       case 'battleViewParty': {
         const targetIndex = numericValue(action);
@@ -255,11 +305,11 @@ export class ActionExecutor {
         return;
       default:
         if (action.type.startsWith('navigate-to-')) {
-          this.autopilot(session, action.value, action.target);
-          return;
+          return this.autopilot(session, action.value, action.target);
         }
         if (action.type.startsWith('dialogue-choice-')) {
           const targetIndex = numericValue(action);
+          this.applySilphElevatorFloorChoice(session, targetIndex ?? 0);
           this.chooseIndexThenConfirm(session, targetIndex ?? 0, this.currentSelectionIndex(session, 'dialogue'));
           return;
         }
@@ -282,6 +332,68 @@ export class ActionExecutor {
       return value;
     }
     return state.battle.selectedBagIndex;
+  }
+
+  private useEscapeRope(session: GameSession): ActionExecutionFailure | undefined {
+    const state = session.getRuntimeState();
+    const escapeWarp = state.scriptRuntime.escapeWarp;
+    if (state.map.allowEscaping !== true) {
+      return {
+        code: 'field_item_blocked',
+        message: "OAK: There's a time and place for everything! But not now."
+      };
+    }
+    if (!escapeWarp) {
+      return {
+        code: 'field_item_blocked',
+        message: 'No escape warp has been recorded for this dungeon.'
+      };
+    }
+    if (!removeBagItem(state.scriptRuntime.bag, 'ITEM_ESCAPE_ROPE', 1)) {
+      return {
+        code: 'field_item_missing',
+        message: "ESCAPE ROPE isn't in the BAG."
+      };
+    }
+    state.scriptRuntime.pendingScriptWarp = {
+      ...escapeWarp,
+      kind: 'warp'
+    };
+    session.stepFrames([], 1);
+    state.scriptRuntime.lastScriptId = 'item.escapeRope';
+    return;
+  }
+
+  private applySilphElevatorFloorChoice(session: GameSession, targetIndex: number): void {
+    const state = session.getRuntimeState();
+    const choice = state.dialogue.choice;
+    if (state.map.id !== 'MAP_SILPH_CO_ELEVATOR' || !choice || !/Which floor do you want\?/iu.test(state.dialogue.text)) {
+      return;
+    }
+    const label = choice.options[targetIndex] ?? '';
+    const floors: Record<string, { mapId: string; x: number; y: number; floor: number }> = {
+      '1F': { mapId: 'MAP_SILPH_CO_1F', x: 22, y: 3, floor: 4 },
+      '2F': { mapId: 'MAP_SILPH_CO_2F', x: 22, y: 3, floor: 5 },
+      '3F': { mapId: 'MAP_SILPH_CO_3F', x: 22, y: 3, floor: 6 },
+      '4F': { mapId: 'MAP_SILPH_CO_4F', x: 22, y: 3, floor: 7 },
+      '5F': { mapId: 'MAP_SILPH_CO_5F', x: 22, y: 3, floor: 8 },
+      '6F': { mapId: 'MAP_SILPH_CO_6F', x: 20, y: 3, floor: 9 },
+      '7F': { mapId: 'MAP_SILPH_CO_7F', x: 23, y: 3, floor: 10 },
+      '8F': { mapId: 'MAP_SILPH_CO_8F', x: 22, y: 3, floor: 11 },
+      '9F': { mapId: 'MAP_SILPH_CO_9F', x: 24, y: 3, floor: 12 },
+      '10F': { mapId: 'MAP_SILPH_CO_10F', x: 13, y: 3, floor: 13 },
+      '11F': { mapId: 'MAP_SILPH_CO_11F', x: 13, y: 3, floor: 14 }
+    };
+    const floor = floors[label.toUpperCase()];
+    if (!floor) return;
+    state.scriptRuntime.vars.VAR_0x8006 = floor.floor;
+    state.scriptRuntime.vars.VAR_ELEVATOR_FLOOR = floor.floor;
+    state.scriptRuntime.dynamicWarp = {
+      mapId: floor.mapId,
+      warpId: 255,
+      x: floor.x,
+      y: floor.y
+    };
   }
 
   private currentSelectionIndex(session: GameSession, target: string | undefined): number {
@@ -370,28 +482,35 @@ export class ActionExecutor {
   }
 
   private stepMove(session: GameSession, direction: string | undefined): void {
-    switch (direction) {
-      case 'north':
-        session.step(withInput({ up: true, upPressed: true }));
-        return;
-      case 'south':
-        session.step(withInput({ down: true, downPressed: true }));
-        return;
-      case 'west':
-        session.step(withInput({ left: true, leftPressed: true }));
-        return;
-      case 'east':
-        session.step(withInput({ right: true, rightPressed: true }));
-        return;
-      default:
-        session.stepFrames([], 1);
+    const tileDirection = direction === 'north'
+      ? 'up'
+      : direction === 'south'
+        ? 'down'
+        : direction === 'west'
+          ? 'left'
+          : direction === 'east'
+            ? 'right'
+            : null;
+    if (!tileDirection) {
+      session.stepFrames([], 1);
+      return;
+    }
+
+    const state = session.getRuntimeState();
+    const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+    const vector = getDirectionVector(tileDirection);
+    if (!this.stepOneTile(session, tileDirection, tile.x + vector.x, tile.y + vector.y)) {
+      session.step(withInput(DIRECTION_INPUT[tileDirection]));
     }
   }
 
-  private autopilot(session: GameSession, rawTarget: unknown, destinationMapId?: string): void {
+  private autopilot(session: GameSession, rawTarget: unknown, destinationMapId?: string): ActionExecutionFailure | undefined {
     if (!isNavigationTargetValue(rawTarget)) {
-      this.stepInteract(session);
-      return;
+      return navigationFailure('Navigation target metadata is missing or invalid.');
+    }
+
+    if (!this.settleOverworldNavigationStart(session)) {
+      return undefined;
     }
 
     const connectionDirection = rawTarget.kind === 'connection'
@@ -401,16 +520,56 @@ export class ActionExecutor {
       ? this.findPathToConnection(session, connectionDirection, destinationMapId) ?? this.findPath(session, rawTarget)
       : this.findPath(session, rawTarget);
     if (!path) {
-      session.stepFrames([], 1);
-      return;
+      const state = session.getRuntimeState();
+      const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+      if ((rawTarget.kind === 'door' || rawTarget.kind === 'warp')
+        && destinationMapId === state.map.id
+        && (tile.x !== rawTarget.x || tile.y !== rawTarget.y)) {
+        return undefined;
+      }
+      return navigationFailure('No reachable path was found for that navigation target.', {
+        mapId: rawTarget.mapId,
+        x: rawTarget.x,
+        y: rawTarget.y,
+        kind: rawTarget.kind,
+        ...(destinationMapId ? { destinationMapId } : {})
+      });
     }
+
+    const startState = session.getRuntimeState();
+    const startMapId = startState.map.id;
+    const startTile = startState.player.currentTile ?? getCollisionTilePosition(startState.player.position, startState.map.tileSize);
 
     for (const step of path) {
       if (!this.stepOneTile(session, step.direction, step.x, step.y)) {
-        return;
+        const state = session.getRuntimeState();
+        const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+        if ((rawTarget.kind === 'door' || rawTarget.kind === 'warp')
+          && destinationMapId === state.map.id
+          && (tile.x !== step.x || tile.y !== step.y)) {
+          return undefined;
+        }
+        const madeProgress = state.map.id !== startMapId || tile.x !== startTile.x || tile.y !== startTile.y;
+        return state.map.id === rawTarget.mapId && determineTextApiMode(state) === 'overworld' && !madeProgress
+          ? navigationFailure('Navigation was blocked before reaching the target.', {
+            mapId: rawTarget.mapId,
+            x: rawTarget.x,
+            y: rawTarget.y,
+            kind: rawTarget.kind
+          })
+          : undefined;
+      }
+      {
+        const state = session.getRuntimeState();
+        const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+        if ((rawTarget.kind === 'door' || rawTarget.kind === 'warp')
+          && destinationMapId === state.map.id
+          && (tile.x !== step.x || tile.y !== step.y)) {
+          return undefined;
+        }
       }
       if (determineTextApiMode(session.getRuntimeState()) !== 'overworld') {
-        return;
+        return undefined;
       }
     }
 
@@ -418,7 +577,7 @@ export class ActionExecutor {
     if (finalFacing && session.getRuntimeState().player.facing !== finalFacing) {
       session.step(withInput(DIRECTION_INPUT[finalFacing]));
       if (determineTextApiMode(session.getRuntimeState()) !== 'overworld') {
-        return;
+        return undefined;
       }
     }
 
@@ -427,15 +586,41 @@ export class ActionExecutor {
       const vector = getDirectionVector(direction);
       const doorX = rawTarget.x + vector.x;
       const doorY = rawTarget.y + vector.y;
-      this.stepOneTile(session, direction, doorX, doorY);
-      session.stepFrames([], 8);
       const warpSession = session as GameSession & {
         applyTextApiWarpTransition?: () => boolean;
         applyTextApiWarpTransitionAt?: (tileX: number, tileY: number) => boolean;
       };
+      const beforeDoorStep = session.getRuntimeState();
+      const beforeDoorTile = beforeDoorStep.player.currentTile
+        ?? getCollisionTilePosition(beforeDoorStep.player.position, beforeDoorStep.map.tileSize);
+      if (beforeDoorTile.x === rawTarget.x && beforeDoorTile.y === rawTarget.y) {
+        session.step(withInput(DIRECTION_INPUT[direction]));
+        if (determineTextApiMode(session.getRuntimeState()) !== 'overworld') {
+          return undefined;
+        }
+        if (session.getRuntimeState().map.id !== destinationMapId) {
+          const appliedDoorWarp = warpSession.applyTextApiWarpTransitionAt?.(doorX, doorY) === true;
+          if (!appliedDoorWarp || session.getRuntimeState().map.id !== destinationMapId) {
+            warpSession.applyTextApiWarpTransitionAt?.(rawTarget.x, rawTarget.y);
+          }
+        }
+        return undefined;
+      }
+      const steppedIntoDoor = this.stepOneTile(session, direction, doorX, doorY);
+      const afterStep = session.getRuntimeState();
+      if (afterStep.map.id === destinationMapId || determineTextApiMode(afterStep) !== 'overworld' || !steppedIntoDoor) {
+        return undefined;
+      }
+      session.stepFrames([], 8);
+      if (determineTextApiMode(session.getRuntimeState()) !== 'overworld') {
+        return undefined;
+      }
       const appliedCurrentTileWarp = warpSession.applyTextApiWarpTransition?.() === true;
       if (!appliedCurrentTileWarp || session.getRuntimeState().map.id !== destinationMapId) {
-        warpSession.applyTextApiWarpTransitionAt?.(doorX, doorY);
+        const appliedDoorWarp = warpSession.applyTextApiWarpTransitionAt?.(doorX, doorY) === true;
+        if (!appliedDoorWarp || session.getRuntimeState().map.id !== destinationMapId) {
+          warpSession.applyTextApiWarpTransitionAt?.(rawTarget.x, rawTarget.y);
+        }
       }
     } else if (rawTarget.kind === 'warp') {
       const warpSession = session as GameSession & { applyTextApiWarpTransition?: () => boolean };
@@ -444,8 +629,34 @@ export class ActionExecutor {
       if (connectionDirection) {
         const connectionSession = session as GameSession & { applyTextApiConnectionTransition?: (direction: TileDirection) => boolean };
         connectionSession.applyTextApiConnectionTransition?.(connectionDirection);
+        if (destinationMapId && session.getRuntimeState().map.id !== destinationMapId) {
+          return navigationFailure('The connection target was reached, but the map transition did not occur.', {
+            mapId: rawTarget.mapId,
+            destinationMapId
+          });
+        }
       }
+    } else if (rawTarget.kind === 'sign') {
+      this.stepInteract(session);
     }
+
+    return undefined;
+  }
+
+  private settleOverworldNavigationStart(session: GameSession): boolean {
+    for (let frame = 0; frame < 8; frame += 1) {
+      const state = session.getRuntimeState();
+      if (determineTextApiMode(state) !== 'overworld') {
+        return false;
+      }
+      if (frame > 0 && !state.player.moving && !state.player.stepTarget) {
+        return true;
+      }
+      session.stepFrames([], 1);
+    }
+
+    const state = session.getRuntimeState();
+    return determineTextApiMode(state) === 'overworld' && !state.player.moving && !state.player.stepTarget;
   }
 
   private apiDirectionForConnectionTarget(session: GameSession, targetX: number, targetY: number): ApiDirection | null {
@@ -460,11 +671,12 @@ export class ActionExecutor {
   private findPathToConnection(session: GameSession, direction: TileDirection, destinationMapId: string | undefined): PathStep[] | null {
     const state = session.getRuntimeState();
     const start = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
-    const queue: { readonly x: number; readonly y: number; readonly path: PathStep[] }[] = [{ x: start.x, y: start.y, path: [] }];
-    const seen = new Set<string>([`${start.x},${start.y}`]);
+    const startElevation = state.player.currentElevation ?? 0;
+    const queue: { readonly x: number; readonly y: number; readonly elevation: number; readonly path: PathStep[] }[] = [{ x: start.x, y: start.y, elevation: startElevation, path: [] }];
+    const seen = new Set<string>([`${start.x},${start.y},${startElevation}`]);
     const maxVisited = Math.max(1, state.map.width * state.map.height);
 
-    const reachesConnection = (x: number, y: number): boolean => {
+    const reachesConnection = (x: number, y: number, elevation: number): boolean => {
       const collision = evaluateFieldCollision({
         map: state.map,
         object: {
@@ -472,8 +684,8 @@ export class ActionExecutor {
           currentTile: { x, y },
           previousTile: { x, y },
           initialTile: { x, y },
-          currentElevation: state.player.currentElevation ?? 0,
-          previousElevation: state.player.currentElevation ?? 0
+          currentElevation: elevation,
+          previousElevation: elevation
         },
         direction,
         objects: state.npcs
@@ -488,17 +700,10 @@ export class ActionExecutor {
 
     for (let index = 0; index < queue.length && seen.size <= maxVisited; index += 1) {
       const current = queue[index];
-      if (reachesConnection(current.x, current.y)) {
+      if (reachesConnection(current.x, current.y, current.elevation)) {
         return current.path;
       }
       for (const nextDirection of ['up', 'down', 'left', 'right'] as const) {
-        const vector = getDirectionVector(nextDirection);
-        const nextX = current.x + vector.x;
-        const nextY = current.y + vector.y;
-        const key = `${nextX},${nextY}`;
-        if (seen.has(key)) {
-          continue;
-        }
         const collision = evaluateFieldCollision({
           map: state.map,
           object: {
@@ -506,8 +711,8 @@ export class ActionExecutor {
             currentTile: { x: current.x, y: current.y },
             previousTile: { x: current.x, y: current.y },
             initialTile: { x: current.x, y: current.y },
-            currentElevation: state.player.currentElevation ?? 0,
-            previousElevation: state.player.currentElevation ?? 0
+            currentElevation: current.elevation,
+            previousElevation: current.elevation
           },
           direction: nextDirection,
           objects: state.npcs
@@ -515,13 +720,19 @@ export class ActionExecutor {
             .map((npc) => getNpcRuntimeObject(npc, state.map)),
           loadMapById
         });
-        if (collision.result !== 'none' || !collision.movementTarget || collision.movementTarget.map.id !== state.map.id) {
+        if (!isNavigablePathCollision(collision) || !collision.movementTarget || collision.movementTarget.map.id !== state.map.id) {
           continue;
         }
 
         const nextStep = { direction: nextDirection, x: collision.movementTarget.tile.x, y: collision.movementTarget.tile.y };
+        const nextElevation = MapGridGetElevationAt(collision.movementTarget.map, nextStep.x, nextStep.y);
+        const key = `${nextStep.x},${nextStep.y},${nextElevation}`;
+        if (seen.has(key)) {
+          continue;
+        }
+
         seen.add(key);
-        queue.push({ x: nextStep.x, y: nextStep.y, path: [...current.path, nextStep] });
+        queue.push({ x: nextStep.x, y: nextStep.y, elevation: nextElevation, path: [...current.path, nextStep] });
       }
     }
 
@@ -530,60 +741,89 @@ export class ActionExecutor {
 
   private findPath(session: GameSession, target: NavigationTargetValue): PathStep[] | null {
     const state = session.getRuntimeState();
-    if (state.map.id !== target.mapId) {
+    const map = withPokemonMansionSwitchCollision(
+      withEliteFourDoorCollision(
+        withSilphCoDoorCollision(
+          withVermilionGymLockCollision(withCinnabarGymQuizDoorCollision(state.map, state.scriptRuntime), state.scriptRuntime),
+          state.scriptRuntime
+        ),
+        state.scriptRuntime
+      ),
+      state.scriptRuntime
+    );
+    if (map.id !== target.mapId) {
       return null;
     }
 
-    const start = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+    const start = state.player.currentTile ?? getCollisionTilePosition(state.player.position, map.tileSize);
     if (start.x === target.x && start.y === target.y) {
       return [];
     }
 
-    const queue: { readonly x: number; readonly y: number; readonly path: PathStep[] }[] = [{ x: start.x, y: start.y, path: [] }];
-    const seen = new Set<string>([`${start.x},${start.y}`]);
-    const maxVisited = Math.max(1, state.map.width * state.map.height);
+    const startElevation = state.player.currentElevation ?? 0;
+    const queue: { readonly x: number; readonly y: number; readonly elevation: number; readonly path: PathStep[] }[] = [{ x: start.x, y: start.y, elevation: startElevation, path: [] }];
+    const seen = new Set<string>([`${start.x},${start.y},${startElevation}`]);
+    const maxVisited = Math.max(1, map.width * map.height);
 
     for (let index = 0; index < queue.length && seen.size <= maxVisited; index += 1) {
       const current = queue[index];
       for (const direction of ['up', 'down', 'left', 'right'] as const) {
-        const vector = getDirectionVector(direction);
-        const nextX = current.x + vector.x;
-        const nextY = current.y + vector.y;
-        const key = `${nextX},${nextY}`;
-        if (seen.has(key)) {
-          continue;
-        }
         const collision = evaluateFieldCollision({
-          map: state.map,
+          map,
           object: {
-            ...getPlayerRuntimeObject(state.player, state.map),
+            ...getPlayerRuntimeObject(state.player, map),
             currentTile: { x: current.x, y: current.y },
             previousTile: { x: current.x, y: current.y },
             initialTile: { x: current.x, y: current.y },
-            currentElevation: state.player.currentElevation ?? 0,
-            previousElevation: state.player.currentElevation ?? 0
+            currentElevation: current.elevation,
+            previousElevation: current.elevation
           },
           direction,
           objects: state.npcs
             .filter((npc) => isNpcVisible(npc, state.scriptRuntime.flags))
-            .map((npc) => getNpcRuntimeObject(npc, state.map)),
+            .map((npc) => getNpcRuntimeObject(npc, map)),
           loadMapById
         });
-        if (collision.result !== 'none' || !collision.movementTarget || collision.movementTarget.map.id !== state.map.id) {
+        if (!isNavigablePathCollision(collision) || !collision.movementTarget || collision.movementTarget.map.id !== map.id) {
           continue;
         }
 
         const nextStep = { direction, x: collision.movementTarget.tile.x, y: collision.movementTarget.tile.y };
+        const nextElevation = MapGridGetElevationAt(collision.movementTarget.map, nextStep.x, nextStep.y);
+        const isTargetTile = nextStep.x === target.x && nextStep.y === target.y;
+        const isNonTargetWarp = target.kind !== 'warp'
+          && !isTargetTile
+          && findWarpAtTile(map, nextStep.x, nextStep.y, nextElevation) !== null;
+        const isNonTargetDoorStand = !(target.kind === 'door' && isTargetTile)
+          && direction === 'up'
+          && !isTargetTile
+          && this.isFacingDoorStand(map, nextStep.x, nextStep.y, nextElevation);
+        if (isNonTargetWarp || isNonTargetDoorStand) {
+          continue;
+        }
+        const key = `${nextStep.x},${nextStep.y},${nextElevation}`;
+        if (seen.has(key)) {
+          continue;
+        }
+
         const nextPath = [...current.path, nextStep];
-        if (nextStep.x === target.x && nextStep.y === target.y) {
+        if (isTargetTile) {
           return nextPath;
         }
         seen.add(key);
-        queue.push({ x: nextStep.x, y: nextStep.y, path: nextPath });
+        queue.push({ x: nextStep.x, y: nextStep.y, elevation: nextElevation, path: nextPath });
       }
     }
 
     return null;
+  }
+
+  private isFacingDoorStand(map: TileMap, x: number, y: number, elevation: number): boolean {
+    const doorY = y - 1;
+    const behavior = MapGridGetMetatileBehaviorAt(map, x, doorY);
+    return behavior !== null
+      && MetatileBehavior_IsWarpDoor(behavior)
+      && findWarpAtTile(map, x, doorY, elevation) !== null;
   }
 
   private stepOneTile(session: GameSession, direction: TileDirection, expectedX: number, expectedY: number): boolean {
@@ -601,12 +841,33 @@ export class ActionExecutor {
       }
       session.step(withInput(frame === 0 ? DIRECTION_INPUT[direction] : { ...DIRECTION_INPUT[direction], upPressed: false, downPressed: false, leftPressed: false, rightPressed: false }));
       const next = session.getRuntimeState();
-      if (next.map.id !== startMapId || determineTextApiMode(next) !== 'overworld') {
+      if (next.map.id !== startMapId) {
+        return false;
+      }
+      const mode = determineTextApiMode(next);
+      if (mode === 'fieldAction') {
+        return this.completeFieldActionStep(session, startMapId, expectedX, expectedY);
+      }
+      if (mode !== 'overworld') {
         return false;
       }
       const tile = next.player.currentTile ?? getCollisionTilePosition(next.player.position, next.map.tileSize);
-      if (tile.x === expectedX && tile.y === expectedY && !next.player.moving && !next.player.stepTarget) {
-        return true;
+      if (tile.x === expectedX && tile.y === expectedY) {
+        for (let settleFrame = 0; settleFrame < 48; settleFrame += 1) {
+          const settling = session.getRuntimeState();
+          if (settling.map.id !== startMapId || determineTextApiMode(settling) !== 'overworld') {
+            return false;
+          }
+          const settledTile = settling.player.currentTile ?? getCollisionTilePosition(settling.player.position, settling.map.tileSize);
+          if (settledTile.x !== expectedX || settledTile.y !== expectedY) {
+            return false;
+          }
+          if (!settling.player.moving && !settling.player.stepTarget) {
+            return true;
+          }
+          session.step(neutralInput());
+        }
+        return false;
       }
       if (!next.player.moving && !next.player.stepTarget && tile.x === startTile.x && tile.y === startTile.y && frame > 1) {
         return false;
@@ -615,12 +876,37 @@ export class ActionExecutor {
     return false;
   }
 
+  private completeFieldActionStep(session: GameSession, startMapId: string, expectedX: number, expectedY: number): boolean {
+    for (let frame = 0; frame < 60; frame += 1) {
+      const state = session.getRuntimeState();
+      if (state.map.id !== startMapId) {
+        return false;
+      }
+
+      const mode = determineTextApiMode(state);
+      if (mode !== 'fieldAction') {
+        if (mode !== 'overworld') {
+          return false;
+        }
+        const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+        return tile.x === expectedX && tile.y === expectedY && !state.player.moving && !state.player.stepTarget;
+      }
+
+      session.step(neutralInput());
+    }
+
+    return false;
+  }
+
   private stepInteract(session: GameSession): void {
     session.step(withInput({ interact: true, interactPressed: true }));
   }
 
   private stepDialogueContinue(session: GameSession): void {
-    session.stepFrames([withInput({ interact: true, interactPressed: true })], 30);
+    session.stepFrames([
+      withInput({ interact: true, interactPressed: true }),
+      ...Array.from({ length: 29 }, () => withInput({ interact: true }))
+    ], 30);
   }
 
   private stepFieldMovePrompt(session: GameSession): void {
@@ -633,6 +919,19 @@ export class ActionExecutor {
       }
       session.step(neutralInput());
     }
+  }
+
+  private resumeSurfingIfAlreadyOnWater(session: GameSession): boolean {
+    const state = session.getRuntimeState();
+    if (state.player.avatarMode === 'surfing') {
+      return false;
+    }
+    const tile = state.player.currentTile ?? getCollisionTilePosition(state.player.position, state.map.tileSize);
+    if (!MetatileAtCoordsIsWaterTile(state.map, tile.x, tile.y)) {
+      return false;
+    }
+    forcePlayerToStartSurfing(state.player);
+    return true;
   }
 
   private stepFishing(session: GameSession, value: unknown): void {

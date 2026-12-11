@@ -1,12 +1,19 @@
 import { describe, expect, test } from 'vitest';
 // @ts-ignore Vitest imports the ESM exporter directly for parity checks.
 import { exportMap } from '../scripts/export-decomp-map.mjs';
+import { createDialogueState } from '../src/game/interaction';
+import { withCinnabarGymQuizDoorCollision } from '../src/game/cinnabarGymQuizDoors';
+import { createMapNpcs } from '../src/game/npc';
+import { createPlayer } from '../src/game/player';
+import { createScriptRuntimeState, runScriptById } from '../src/game/scripts';
 import {
   loadCinnabarIslandMap,
+  loadMapById,
   mapFromCompactSource,
   parseCompactMapSource,
   type CompactMapSource
 } from '../src/world/mapSource';
+import { MapGridGetCollisionAt } from '../src/world/tileMap';
 import cinnabarIslandMapJson from '../src/world/maps/cinnabarIsland.json';
 
 const toWalkable = (collisionRows: string[]): boolean[] =>
@@ -176,5 +183,33 @@ describe('Cinnabar Island compact map source', () => {
       { x: 14, y: 11, elevation: 0, destMap: 'MAP_CINNABAR_ISLAND_POKEMON_CENTER_1F', destWarpId: 0 },
       { x: 19, y: 11, elevation: 0, destMap: 'MAP_CINNABAR_ISLAND_MART', destWarpId: 1 }
     ]);
+  });
+
+  test('on-transition map script unlocks the gym door after the Secret Key flag', () => {
+    const runtime = createScriptRuntimeState();
+    runtime.flags.add('FLAG_HIDE_POKEMON_MANSION_B1F_SECRET_KEY');
+
+    const ran = runScriptById('CinnabarIsland_OnTransition', {
+      runtime,
+      player: createPlayer(),
+      dialogue: createDialogueState(),
+      npcs: createMapNpcs(loadCinnabarIslandMap())
+    });
+
+    expect(ran).toBe(true);
+    expect(runtime.vars.VAR_TEMP_1).toBe(1);
+    expect(runtime.flags.has('FLAG_WORLD_MAP_CINNABAR_ISLAND')).toBe(true);
+  });
+
+  test('Cinnabar Gym quiz flags open the same collision tiles as the door setmetatile scripts', () => {
+    const runtime = createScriptRuntimeState();
+    runtime.flags.add('FLAG_CINNABAR_GYM_QUIZ_1');
+    const gym = loadMapById('MAP_CINNABAR_ISLAND_GYM');
+    expect(gym).not.toBeNull();
+    expect(MapGridGetCollisionAt(gym!, 26, 9)).not.toBe(0);
+
+    const opened = withCinnabarGymQuizDoorCollision(gym!, runtime);
+
+    expect(MapGridGetCollisionAt(opened, 26, 9)).toBe(0);
   });
 });
